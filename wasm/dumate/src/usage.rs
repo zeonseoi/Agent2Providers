@@ -106,11 +106,34 @@ pub fn query() -> Result<Value> {
             .sum::<f64>();
         window["runsOut"] = json!(expiring);
         window["runsOutAt"] = json!(expires);
+        // 网关按 `windows[].expiresAt` 认到期（`runsOutAt` 只有脚本插件宿主会转写）；
+        // 补一份标准键，账号排序与「即将过期」才读得到。
+        window["expiresAt"] = json!(expires);
     }
     windows.push(window);
+    // 网关的积分明细 / 到期排序只认 `credits[] {name, total, used, remain, expireAt}`：
+    // 把 `packages` 按标准键再投影一份（`expireAt` 由上游 `expireDate` 而来），
+    // 缺值的键不写（与各家「未声明就不写」的口径一致）。
+    let credits: Vec<Value> = packages
+        .iter()
+        .map(|package| {
+            let mut row = json!({
+                "name": package["label"],
+                "total": package["total"],
+                "used": package["used"],
+                "remain": package["remaining"],
+                "grantAt": package["grantedAt"],
+                "expireAt": package["expiresAt"],
+            });
+            if let Some(object) = row.as_object_mut() {
+                object.retain(|_, value| !value.is_null());
+            }
+            row
+        })
+        .collect();
     let mut report = json!({ "provider": endpoints::PROVIDER,
         "plan": match data["isSubscribed"].as_bool() { Some(true) => "搭子订阅账号", Some(false) => "搭子体验账号", None => "百度搭子" },
-        "unit": "积分", "windows": windows, "packages": packages,
+        "unit": "积分", "windows": windows, "packages": packages, "credits": credits,
         "throttled": data["modelThrottleInfo"]["throttled"].as_bool(),
         "message": "积分包和到期时间来自官方接口；缺少读数时留空，不估算余额。" });
     if remaining.is_none() {
