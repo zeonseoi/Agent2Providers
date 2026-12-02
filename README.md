@@ -1,6 +1,6 @@
 # Agent2Providers
 
-**English** · [简体中文](README.zh-CN.md)
+**English** · [简体中文](README.zh-CN.md) · [Writing a Provider Plugin](./docs/writing-provider-plugin.en.md)
 
 **Provider Enhancement** (提供商增强) is the official provider plugin for [Agent2API](https://github.com/aimod-cc/Agent2API).
 It supplies provider-specific sign-in and account import, model requests, credential
@@ -30,6 +30,7 @@ WASM migration additions:
 - AutoClaw International restores the official Zai authorization branch; plugins cannot read environment variables themselves.
 - WorkBuddy China checks official connectivity before its single chat submission and selects the official backup origin or validated address candidates when needed. It preserves the original proxy and TLS verification and does not replay a submitted chat.
 - Raccoon parses standard streaming responses directly without a redundant protocol-conversion round trip. Tools, reasoning, usage, error detection, real completion markers and bounded streaming are retained. The matching host grants capped compute budgets from actual input and new upstream content, with separate fuel, stack, memory and timeout diagnostics. Implemented but unverified.
+- For Raccoon's `sn-deepseek-v4-1-flash-1017`, the plugin sends the reasoning level specified by the model mapping or request. Enabling thinking alone does not imply `high`; an unsupported request level is rejected before sending. This rule does not apply to other models.
 
 All additions are implemented but unverified. Compilation, packaging and signatures do not establish live-account acceptance.
 
