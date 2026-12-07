@@ -16,6 +16,7 @@ mod config;
 mod desktop_launch;
 mod errors;
 mod i18n;
+mod import_credentials;
 mod login;
 mod login_key;
 mod models;
@@ -87,8 +88,8 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "login.start" => login::start(&params),
         "login.poll" => login::poll(&params),
         "login.cancel" => login::cancel(),
-        "models.list" => models::snapshot(),
-        "models.refresh" => models::refresh(params["force"] == true),
+        "models.list" => models::current(&params),
+        "models.refresh" => models::refresh(&params),
         "usage.query" => usage::query(),
         "checkin.claim" => checkin::run(),
         "claim.status" => claim::preview(true, false),
