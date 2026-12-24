@@ -119,6 +119,15 @@ impl Prepared {
         })
     }
 
+    pub fn has_images(&self) -> bool {
+        self.has_images
+    }
+
+    #[cfg(test)]
+    pub fn normalized_body(&self) -> &Value {
+        &self.body
+    }
+
     /// 仅就地覆写当前候选通道的顶层标量字段，不克隆 messages / tools。
     pub fn for_route(&mut self, route: &Route) -> Result<&Value, Error> {
         if self.has_images && route.supports_images == Some(false) {

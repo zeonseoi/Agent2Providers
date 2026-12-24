@@ -2,8 +2,8 @@
 //! 已输出后绝不重放；流后半正式quota错误返回主机，冷却记账能力未接，不私改账号状态。
 
 use super::{
-    account, client, credentials, device, endpoints, errors, events::Decoder, headers, models,
-    payload, refresh,
+    account, agent_v3, client, credentials, device, endpoints, errors, events::Decoder, headers,
+    models, payload, refresh,
     stream::{parse_session_usage, Output, SessionCacheUsage},
     util,
 };
@@ -69,6 +69,10 @@ fn session(params: &Value, record: &Value) -> Result<String> {
     if raw.len() > 4096 {
         return Err(Error::http(400, "Trae 会话标识过长"));
     }
+    if is_auxiliary_request(&params["body"]) {
+        // 标题/摘要/输入建议等一次性辅助请求不得与主对话共用上游会话，否则 history 互相污染。
+        return util::uuid();
+    }
     let first = params["body"]["messages"]
         .as_array()
         .and_then(|messages| messages.iter().find(|message| message["role"] == "user"))
@@ -113,6 +117,40 @@ fn session(params: &Value, record: &Value) -> Result<String> {
         &digest[16..20],
         &digest[20..32]
     ))
+}
+
+/// 无工具且输出上限很小的一次性辅助请求（标题/摘要/输入建议）常与主对话共用网关会话标识；
+/// 继续复用上游 conversation_id 会让服务端 history 互相污染并并发干扰，故每次独立会话。
+fn is_auxiliary_request(body: &Value) -> bool {
+    if body
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty())
+    {
+        return false;
+    }
+    let max_tokens = ["max_completion_tokens", "max_tokens"]
+        .into_iter()
+        .filter_map(|key| body.get(key).and_then(Value::as_i64))
+        .find(|tokens| *tokens > 0)
+        .unwrap_or(0);
+    if !(1..=512).contains(&max_tokens) {
+        return false;
+    }
+    !body
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+                matches!(role, "tool" | "function")
+                    || message
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .is_some_and(|calls| !calls.is_empty())
+                    || message.get("function_call").is_some_and(Value::is_object)
+            })
+        })
 }
 
 const CACHE_BACKFILL_ATTEMPTS: usize = 2;
@@ -248,7 +286,7 @@ pub fn forward(mut params: Value) -> Result<()> {
         }
         Err(error) => return Err(error),
     };
-    let session = session(&params, &record)?;
+    let mut session = session(&params, &record)?;
     let raw_body = sdk::take_body(&mut params).unwrap_or(Value::Null);
     drop(params);
     if routes.is_empty() {
@@ -265,6 +303,109 @@ pub fn forward(mut params: Value) -> Result<()> {
             }
             Err(error) => return Err(error),
         };
+        if !route.ide_client {
+            let mut rotated_4011 = false;
+            let mut retried_empty = false;
+            let mut output = Output::new(&shown)?;
+            loop {
+                let secret = credentials::parse(&record["secret"])?;
+                account::unchanged(&record["secret"])?;
+                let (conversation_id, _) = match agent_v3::load_conversation(&secret, &session) {
+                    Ok(value) => value,
+                    Err(error) if agent_v3::should_fallback(&error) => break,
+                    Err(error) => return Err(error),
+                };
+                let agent_secret = device::chat_device_secret(&secret).unwrap_or_else(|| secret.clone());
+                let request = match agent_v3::prepare(&agent_secret, &route, body, &conversation_id) {
+                    Ok(request) => request,
+                    Err(error) if agent_v3::should_fallback(&error) => break,
+                    Err(error) => return Err(error),
+                };
+                let response = http::open_raw(
+                    "POST",
+                    agent_v3::TASK_URL,
+                    request.headers,
+                    Some(&request.body),
+                )
+                .map_err(errors::transport)?;
+                let status = response.status;
+                let json_response = response.headers["content-type"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("application/json");
+                let result = if !(200..300).contains(&status) || json_response {
+                    match client::read(response) {
+                        Ok(reply) => Err(errors::upstream(status, &reply.body)),
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    match agent_v3::consume(response, &mut output, &request.tools) {
+                        Err(error) if error.code.as_deref() == Some("trae_empty_response") => {
+                            Err(error)
+                        }
+                        Err(error) => {
+                            output.fail(error)?;
+                            output.end()
+                        }
+                        other => other,
+                    }
+                };
+                if let Err(error) = &result {
+                    if error.code.as_deref() == Some("trae_empty_response") {
+                        if !retried_empty {
+                            retried_empty = true;
+                            if output.started {
+                                output.suppress_reasoning();
+                            }
+                            output.reset_usage();
+                            // 换一个全新会话重试，不轮换账号全局盐，避免影响其他会话的上游历史。
+                            session = util::uuid()?;
+                            continue;
+                        }
+                        if output.started || output.observed_tools() {
+                            output.fail(error.clone())?;
+                            let _ = output.end();
+                            return result;
+                        }
+                    }
+                }
+                if output.started || output.observed_tools() {
+                    if result.is_ok() {
+                        let _ = models::remember(&record["secret"], &model, &route);
+                    }
+                    return result;
+                }
+                match result {
+                    Ok(()) => {
+                        let _ = models::remember(&record["secret"], &model, &route);
+                        return Ok(());
+                    }
+                    Err(error) if error.upstream_code == Some(4011) && !rotated_4011 => {
+                        if let Err(rotate_error) = agent_v3::rotate_salt(&secret) {
+                            return Err(rotate_error);
+                        }
+                        rotated_4011 = true;
+                        output = Output::new(&shown)?;
+                    }
+                    Err(error)
+                        if error.code.as_deref() == Some("trae_session_expired") && !renewed =>
+                    {
+                        record = refresh::ensure(true, Some(&record["secret"]))?;
+                        renewed = true;
+                        output = Output::new(&shown)?;
+                        if !models::for_chat(&record, &model)?.contains(&route) {
+                            return Err(Error::http(
+                                409,
+                                "Trae 续期后的模型通道已变化，请重新发送请求",
+                            )
+                            .with_code("local_precondition"));
+                        }
+                    }
+                    Err(error) if agent_v3::should_fallback(&error) => break,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         let mut try_shaped = false;
         let mut stored_4011: Option<Error> = None;
         loop {
@@ -372,7 +513,41 @@ pub fn forward(mut params: Value) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::should_retry_session_usage_status;
+    use super::{is_auxiliary_request, should_retry_session_usage_status};
+    use agent2api_wasm_sdk::json;
+
+    #[test]
+    fn auxiliary_requests_are_isolated_from_main_conversations() {
+        let summarizer = json!({
+            "max_completion_tokens": 64,
+            "messages": [
+                {"role": "developer", "content": "You are an expert conversation summarizer."},
+                {"role": "user", "content": "帮我看看这个报错"}
+            ]
+        });
+        assert!(is_auxiliary_request(&summarizer), "标题/摘要辅助请求应走独立会话");
+
+        let main_chat = json!({
+            "max_completion_tokens": 131072,
+            "tools": [{"type": "function", "function": {"name": "Agent"}}],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        assert!(!is_auxiliary_request(&main_chat), "主对话不得被隔离");
+
+        let with_tool_history = json!({
+            "max_tokens": 256,
+            "messages": [
+                {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "Agent", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "done"}
+            ]
+        });
+        assert!(!is_auxiliary_request(&with_tool_history), "带工具历史的请求仍属主对话");
+
+        let no_limit = json!({
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        assert!(!is_auxiliary_request(&no_limit), "无输出上限的普通请求不得误判");
+    }
 
     #[test]
     fn session_usage_only_retries_5xx_statuses() {
@@ -383,4 +558,5 @@ mod tests {
             assert!(should_retry_session_usage_status(status), "status={status} 应允许重试一次");
         }
     }
+
 }
