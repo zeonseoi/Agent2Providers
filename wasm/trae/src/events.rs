@@ -18,31 +18,8 @@ pub enum Event {
         reason: String,
         usage: Option<Value>,
     },
-    AgentThought {
-        text: String,
-        reasoning: String,
-    },
-    AgentToolCall(Value),
-    AgentTurnCompletion {
-        reason: String,
-        task_completion: Option<bool>,
-    },
     Error(Error),
     Other,
-}
-
-fn first_text(fields: &[Option<&Value>]) -> String {
-    fields
-        .iter()
-        .flatten()
-        .filter_map(|v| v.as_str())
-        .find(|v| !v.is_empty())
-        .unwrap_or("")
-        .to_string()
-}
-
-fn terminal_reason(value: &Value) -> String {
-    util::text(value, &["finish_reason", "stop_reason", "finishReason"]).to_ascii_lowercase()
 }
 
 fn finish_reason(value: &Value) -> String {
@@ -92,10 +69,6 @@ fn is_core_event(event: &str) -> bool {
             | "done"
             | "response_done"
             | "stream_done"
-            | "thought"
-            | "tool_call"
-            | "turn_completion"
-            | "chat_done"
     )
 }
 
@@ -223,20 +196,6 @@ fn parse(event: &str, data: &str) -> Result<Event> {
                 Event::Metadata { session_id }
             }
         }
-        "thought" => Event::AgentThought {
-            text: first_text(&[parsed.get("thought"), parsed.get("content"), parsed.get("response")]),
-            reasoning: first_text(&[
-                parsed.get("reasoning_content"),
-                parsed.get("reasoning"),
-                parsed.pointer("/delta/reasoning_content"),
-                parsed.pointer("/delta/reasoning"),
-            ]),
-        },
-        "tool_call" => Event::AgentToolCall(parsed),
-        "turn_completion" | "chat_done" => Event::AgentTurnCompletion {
-            reason: terminal_reason(&parsed),
-            task_completion: parsed.get("task_completion").and_then(Value::as_bool),
-        },
         "token_usage" => Event::Usage(parsed.get("usage").cloned().unwrap_or(parsed)),
         "done" | "response_done" | "stream_done" => Event::Done {
             reason: finish_reason(&parsed),
@@ -249,16 +208,12 @@ fn parse(event: &str, data: &str) -> Result<Event> {
     })
 }
 
-const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
-
 #[derive(Default)]
 pub struct Decoder {
     line: Vec<u8>,
     event: String,
     data: String,
     skip_lf: bool,
-    skip_event: bool,
-    skipped_line: bool,
     bytes: usize,
 }
 
@@ -273,12 +228,9 @@ impl Decoder {
             }
             self.event.clear();
             self.data.clear();
-            self.skip_event = false;
             self.bytes = 0;
         } else if let Some(event) = line.strip_prefix("event:") {
             self.event = event.trim().into();
-            // history 事件会回放整段对话，长上下文时可超过单事件上限；内容不参与输出，直接丢弃数据行。
-            self.skip_event = event_name(&self.event) == "history";
         } else if let Some(data) = line.strip_prefix("data:") {
             if !self.data.is_empty() {
                 self.data.push('\n');
@@ -297,22 +249,8 @@ impl Decoder {
                     continue;
                 }
             }
-            if self.skip_event {
-                if matches!(*byte, b'\r' | b'\n') {
-                    if self.skipped_line {
-                        self.skipped_line = false;
-                    } else if let Err(error) = self.end_line(&mut events) {
-                        events.push(Event::Error(error));
-                        break;
-                    }
-                    self.skip_lf = *byte == b'\r';
-                } else {
-                    self.skipped_line = true;
-                }
-                continue;
-            }
             self.bytes = self.bytes.saturating_add(1);
-            if self.bytes > MAX_EVENT_BYTES {
+            if self.bytes > 1024 * 1024 {
                 events.push(Event::Error(Error::http(
                     502,
                     "Trae 单个流式事件超过大小限制",
@@ -320,8 +258,6 @@ impl Decoder {
                 self.line.clear();
                 self.event.clear();
                 self.data.clear();
-                self.skip_event = false;
-                self.skipped_line = false;
                 self.bytes = 0;
                 break;
             }
@@ -480,103 +416,13 @@ mod tests {
                     assert_eq!(reason, "stop");
                     done = true;
                 }
-                Event::Other
-                | Event::Metadata { .. }
-                | Event::AgentThought { .. }
-                | Event::AgentToolCall(_)
-                | Event::AgentTurnCompletion { .. } => {}
+                Event::Other | Event::Metadata { .. } => {}
                 Event::Error(err) => panic!("流中不应出现错误: {}", err.message),
                 Event::Usage(_) => {}
             }
         }
         assert_eq!(texts, vec!["第一段", "第二段"]);
         assert!(done);
-    }
-
-    #[test]
-    fn skips_oversized_history_event_without_breaking_stream() {
-        let big = "历".repeat(500_000);
-        let stream = format!(
-            concat!(
-                "event: history\ndata: {{\"history_data\":\"{}\"}}\n\n",
-                "event: thought\ndata: {{\"thought\":\"最终回答\",\"reasoning_content\":\"\"}}\n\n",
-                "event: turn_completion\ndata: {{\"task_completion\":true}}\n\n",
-            ),
-            big
-        );
-        let mut decoder = Decoder::default();
-        let events = decoder.push(stream.as_bytes()).expect("解码不应失败");
-        let mut text = String::new();
-        let mut completed = false;
-        for event in events {
-            match event {
-                Event::AgentThought { text: part, .. } => text.push_str(&part),
-                Event::AgentTurnCompletion { task_completion, .. } => {
-                    completed = task_completion == Some(true);
-                }
-                Event::Error(error) => panic!("history 大事件不应中断流: {}", error.message),
-                _ => {}
-            }
-        }
-        assert_eq!(text, "最终回答");
-        assert!(completed);
-    }
-
-    #[test]
-    fn parses_agent_v3_thought_tool_call_and_turn_completion() {
-        match parse(
-            "thought",
-            r#"{"reasoning_content":"思考中","thought":"答案"}"#,
-        )
-        .expect("thought 应正常解析")
-        {
-            Event::AgentThought { text, reasoning } => {
-                assert_eq!(text, "答案");
-                assert_eq!(reasoning, "思考中");
-            }
-            _ => panic!("期望解析为 AgentThought"),
-        }
-        match parse(
-            "tool_call",
-            r#"{"toolcall_id":"tc1","tool_name":"run_mcp","arguments":"{\"city\":\"Paris\"}"}"#,
-        )
-        .expect("tool_call 应正常解析")
-        {
-            Event::AgentToolCall(data) => {
-                assert_eq!(data["toolcall_id"], json!("tc1"));
-                assert_eq!(data["tool_name"], json!("run_mcp"));
-            }
-            _ => panic!("期望解析为 AgentToolCall"),
-        }
-        match parse(
-            "turn_completion",
-            r#"{"task_completion":false,"finish_reason":"end_turn"}"#,
-        )
-        .expect("turn_completion 应正常解析")
-        {
-            Event::AgentTurnCompletion {
-                reason,
-                task_completion,
-            } => {
-                assert_eq!(reason, "end_turn");
-                assert_eq!(task_completion, Some(false));
-            }
-            _ => panic!("期望解析为 AgentTurnCompletion"),
-        }
-        match parse("output", r#"{"response":"回答","reasoning_content":"思路"}"#)
-            .expect("output 应正常解析")
-        {
-            Event::Output {
-                text,
-                reasoning,
-                tools,
-            } => {
-                assert_eq!(text, "回答");
-                assert_eq!(reasoning, "思路");
-                assert!(tools.is_none());
-            }
-            _ => panic!("期望解析为 Output"),
-        }
     }
 
     #[test]

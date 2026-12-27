@@ -20,7 +20,6 @@ pub struct Output {
     tools_seen: bool,
     tool_calls: Vec<ToolCall>,
     ended: bool,
-    suppress_reasoning: bool,
 }
 
 #[derive(Default)]
@@ -152,6 +151,11 @@ const TOOL_KEEPALIVE_INTERVAL_MS: i64 = 5_000;
 
 fn has_at_least_chars(text: &str, min: usize) -> bool {
     text.len() >= min && text.chars().nth(min - 1).is_some()
+}
+
+#[allow(dead_code)]
+pub(crate) fn normalize_usage(value: &Value) -> Option<Value> {
+    usage(value)
 }
 
 fn usage(value: &Value) -> Option<Value> {
@@ -418,7 +422,6 @@ impl Output {
             tools_seen: false,
             tool_calls: Vec::new(),
             ended: false,
-            suppress_reasoning: false,
         })
     }
 
@@ -466,7 +469,7 @@ impl Output {
     }
 
     fn reasoning(&mut self, incoming: String) -> Result<String> {
-        if self.suppress_reasoning || incoming.is_empty() {
+        if incoming.is_empty() {
             self.last_reasoning.clear();
             return Ok(String::new());
         }
@@ -497,17 +500,6 @@ impl Output {
         }
         self.reasoning.push_str(&delta);
         Ok(delta)
-    }
-
-    pub fn suppress_reasoning(&mut self) {
-        self.suppress_reasoning = true;
-        self.reasoning.clear();
-        self.reasoning_chars = 0;
-        self.last_reasoning.clear();
-    }
-
-    pub fn reset_usage(&mut self) {
-        self.usage = None;
     }
 
     pub fn fail(&mut self, error: Error) -> Result<()> {
@@ -683,10 +675,7 @@ impl Output {
         }
         match event {
             Event::Error(error) => self.fail(error)?,
-            Event::Other
-            | Event::AgentThought { .. }
-            | Event::AgentToolCall(_)
-            | Event::AgentTurnCompletion { .. } => {}
+            Event::Other => {}
             Event::Metadata { session_id } => {
                 if !session_id.is_empty() {
                     self.session_id = Some(session_id);
@@ -823,7 +812,8 @@ pub struct SessionCacheUsage {
     pub cache_write_tokens: Option<i64>,
 }
 
-fn zero_cache_read_tokens(usage: &Value) -> Option<(i64, i64)> {
+#[allow(dead_code)]
+pub(crate) fn zero_cache_read_tokens(usage: &Value) -> Option<(i64, i64)> {
     let input = usage.get("prompt_tokens").and_then(util::integer).filter(|n| *n > 0)?;
     let output = usage.get("completion_tokens").and_then(util::integer).filter(|n| *n >= 0)?;
     let cached = [
@@ -956,7 +946,6 @@ mod tests {
                 failure: None, usage: None, session_id: None, reasoning: String::new(), reasoning_chars: 0,
                 last_reasoning: String::new(), last_keepalive: None, tools_seen: false, ended: false,
                 tool_calls: vec![ToolCall { name: "Bash".into(), arguments: scalar.into(), ..ToolCall::default() }],
-                suppress_reasoning: false,
             };
             assert_eq!(out.flush_tools().expect_err("non-object must fail").status, Some(502));
         }
@@ -1004,22 +993,6 @@ mod tests {
         assert_eq!(u["prompt_tokens_details"]["cached_tokens"], json!(4096));
         assert_eq!(u["cache_creation_input_tokens"], json!(128));
         assert_eq!(u["prompt_tokens_details"]["cache_write_tokens"], json!(128));
-    }
-
-    #[test]
-    fn suppresses_reasoning_after_reset_for_retry() {
-        let mut out = Output {
-            id: "t".into(), model: "m".into(), created: 0, started: true, terminal: false,
-            failure: None, usage: None, session_id: None, reasoning: "旧思考".into(), reasoning_chars: 3,
-            last_reasoning: "旧思考".into(), last_keepalive: None, tools_seen: false, ended: false,
-            tool_calls: Vec::new(), suppress_reasoning: false,
-        };
-        out.suppress_reasoning();
-        assert!(out.suppress_reasoning);
-        assert!(out.reasoning.is_empty());
-        assert_eq!(out.reasoning_chars, 0);
-        assert!(out.last_reasoning.is_empty());
-        assert!(out.reasoning("新思考".into()).unwrap().is_empty());
     }
 
     #[test]

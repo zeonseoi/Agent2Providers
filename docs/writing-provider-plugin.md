@@ -94,6 +94,7 @@ my-provider-plugin/
 - `id`：全局唯一包标识，建议使用 `agent2api-wasm-<name>`，只含小写字母、数字和连字符。
 - `protocol`：固定为 `1`。
 - `providers`：仅允许包含 **1** 个提供商对象；若属于网页端反代提供商，可额外设置 `"provider_category": "web"`（详见 `Agent2WebProviders`）。
+- `min_app_version` / `minAppVersion`（可选）：合法 semver 字符串，声明该插件版本要求的最低主程序版本；**严禁在 `wasm.json` 中新增未支持的顶层字段**（否则旧主程序会因严格校验报「Wasm 权限清单格式无效」）。
 - 禁止在 `pack.json` 中声明 `ui` 字段，也禁止在包内放入 `ui/` 目录。
 
 ### `wasm.json`
@@ -239,6 +240,30 @@ cargo build --release --target wasm32-unknown-unknown
 ---
 
 ## 8. 协议变更记录
+
+### 2026-12（3.7.7 / 后续版本）：`pack.json` 支持可选 `min_app_version` / `minAppVersion` 与分发目录版本级兼容元数据
+
+- **变更内容**：`pack.json` 新增可选字段 `min_app_version` / `minAppVersion`（合法 semver 字符串），管理后台、官网 `/api/plugins/catalog` 及社区目录（`community-plugins.json`）同步在版本级输出 `abi`、`requires`、`minAppVersion`（同时根据特征自动推导最低主程序版本，与显式值取 semver 最大值），供客户端在下载前做兼容预检拦截与跳过自动更新；构建仓库发布校验脚本同步校验该字段为合法 semver。**严禁在 `wasm.json` 中新增未支持的顶层字段**（否则旧主程序会因严格校验报「Wasm 权限清单格式无效」）。
+- **生效版本**：主程序 `3.7.7` 及后续版本生效客户端下载前拦截与跳过自动更新（管理后台目录即刻兼容）。
+- **兼容性与迁移**：对既有插件 **100% 向后兼容**（所有新增字段均为可选，旧插件无需修改，旧客户端自动忽略目录新字段）。
+
+### 2026-12（3.7.5 之后）：提供商插件支持可选账号型批量网页抓取（`web-search.capabilities` / `web-fetch.fetch`）
+
+- **变更内容**：主程序扩展 `admin.action` `"web-search.capabilities"`（`version: 1`），新增可选 `"fetch": true` 与 `"max_fetch_urls"`（`1..=10`，默认 `10`），并与 `"search": true` 解耦（插件可仅支持搜索、仅支持抓取或同时支持两者，无需新增 `requires`）；同时新增可选 `admin.action` `"web-fetch.fetch"`（入参 `{ "urls", "timeout_seconds" }`，返回 `{ "pages": [{ "requestedUrl"|"requested_url"?, "url", "title"?, "content"|"markdown"|"text", "publishedDate"|"published_date"? }], "errors"?: [{ "url", "code"?, "message"? }] }`）。宿主按 `max_fetch_urls` 对同一绑定账号分批串行抓取、保持输入顺序并裁剪正文，在 Skill / REST（`/api/web-search/fetch`）/ MCP 三通道统一执行网关 Key 提供商权限校验，并在后台支持单测抓取（`operation: "fetch"`）。
+- **生效版本**：主程序 `3.7.5` 之后的发布版本及内置「Agent2API 插件制作」Skill（`1.0.14`）。
+- **兼容性与迁移**：既有官方与第三方插件 **100% 向后兼容**（`protocol: 1`、`abi: 1`、`requires` 不变；仅声明 `search: true` 的既有插件自动按 `fetch: false` 兼容）；声明 `fetch: true` 的新版插件在 `<= 3.7.5` 旧主程序上不会被识别为抓取来源，使用前需先升级主程序。
+
+### 2026-12（3.7.5 之后）：新增四项通用去耦合宿主能力（`crypto.pow.v1`、`login.webview-capture.v1`、`desktop.credentials.declarative.v1` 及放宽 `custom_loopback_profiles`）
+
+- **变更内容**：主程序新增通用受控 PoW 计算服务 `crypto.pow.v1`（`crypto.pow.solve`，支持 `cap_sha256`、`sha256_prefix`、`keccak256_match`/`deepseek_hash_v1`，限并发 4 / 60 秒 / 8,000,000 哈希 / 难度 2,000,000，旧 `crypto.deepseek-pow.v1` 与 `crypto.monkeycode-cap.v1` 底层复用）；放宽 `managed_login.custom_loopback_profiles`（改为仅精确拦截 6 个内置旧版 profile ID 冲突，端口上限 16、授权来源上限 48，取消 `kiro` 特例上限）；新增声明式桌面端网页抓登录 `login.webview-capture.v1`（`wasm.json` `webview_capture`，无自定义脚本，仅声明属 `origins` 的公网精确 HTTPS `target_origins`、PSL 同站 `cookie_domains`、Cookie/localStorage 白名单与全部必填完成条件、`stable_ms` ≤ 10 秒）；新增声明式本机只读凭据源 `desktop.credentials.declarative.v1`（`wasm.json` `desktop_credentials`，支持 `json_file`、只读 `sqlite` 与 `keyring`，拦截敏感路径/符号链接并支持 `remote_snapshot: true`）。`agent2api-wasm-sdk` 同步补充 `sdk::pow`、`sdk::desktop_credentials` 与 `sdk::webview_capture` 通用封装。
+- **生效版本**：主程序 `3.7.5` 之后的发布版本及内置「Agent2API 插件制作」Skill（`1.0.13`）。
+- **兼容性与迁移**：既有官方与第三方插件 **100% 向后兼容**（`protocol: 1`、`abi: 1` 与旧能力/旧辅助声明全部保留）；使用新能力或放宽后回环上限的插件在 `<= 3.7.5` 旧主程序上会被校验拦截，安装前需先升级主程序。
+
+### 2026-12（3.7.5 之后）：`provider.info` 新增统一账户错误语义声明（`error_semantics`）、动态登录声明与运行时图标自动加载
+
+- **变更内容**：主程序在凭证维护、余额查询、账号预热与对话转发中改为按统一标准语义自动处置，插件可在 `provider.info` 握手返回中新增可选顶层数组 `error_semantics`（格式 `[{ "semantic": "<标准语义>", "codes": ["..."] }]`，最多 32 条、每条最多 64 个码），支持 7 个标准语义：`relogin_required`、`refresh_unconfirmed`、`verification_required`、`service_restricted`、`account_ineligible`、`quota_exhausted`、`no_usage_retry`；`agent2api-wasm-sdk::error_rules` 同步提供 `SEMANTIC_*` 常量、`semantic(...)` 与 `attach_semantics(...)`（同时在 `sdk::Error` 预留默认不序列化的可选 `account_semantic` 字段）。桌面端登录窗口同步在 `login.start` 响应中新增可选 `callbackUrls` / `callbacks` 与 `login_ui` 行为开关（`allowHttpsPopups`、`directLoopbackCallback`、`socialRestore`），且 `/plugins/runtime/providers/<id>.(png|svg|webp|jpg)` 改为优先从已安装插件包动态读取自带图标。
+- **生效版本**：主程序 `3.7.5` 之后的发布版本及更新后的 `agent2api-wasm-sdk`。
+- **兼容性与迁移**：既有官方与第三方插件 **100% 向后兼容**（`protocol: 1`、`abi: 1`、`requires` 不变）；在 `provider.info` 中声明 `error_semantics` 对 `<= 3.7.5` 旧主程序完全无害（旧主程序自动忽略），无需改动运行期错误 `code`；注意 `sdk::Error.account_semantic` 仅限主程序 `> 3.7.5` 使用，跨版本分发请优先使用 `provider.info` 的 `error_semantics`。
 
 ### 2026-12（3.7.4 之后）：`protocol.request` 协议转换上限对齐插件消息通道（128 MiB / 旧插件 16 MiB）并优化 413 与资源超限报错
 
