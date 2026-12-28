@@ -1260,6 +1260,74 @@ mod tests {
     }
 
     #[test]
+    fn recovers_merged_parameter_dsml_defer_calls_without_calls_open() {
+        let declared: HashSet<String> = ["Bash".to_string()].into_iter().collect();
+        let offered = vec![OfferedTool {
+            name: "Bash".into(),
+            description: "run cmd".into(),
+            parameters: json!({ "type": "object", "properties": { "command": { "type": "string" } } }),
+        }];
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "deepseek-v4.1-flash-1214-max",
+            "umid-merged",
+            &declared,
+            &offered,
+            &ctx,
+        )
+        .unwrap();
+        let raw = concat!(
+            "我继续核对。\n\n\n",
+            "<｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">\n",
+            "<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">Bash</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"params\" string=\"false\">{\"command\":\"echo one\"}</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "<｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">\n",
+            "<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">Bash</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"params\" string=\"false\">{\"command\":\"echo two\"}</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "<｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">\n",
+            "<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">Bash</｜｜DSML｜｜ parameter name=\"params\" string=\"false\">{\"command\":\"echo three\"}</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "</｜｜DSML｜｜ calls>",
+        );
+        let body = format!(
+            "{}{}",
+            format!("event: output_text_delta\ndata: {}\n\n", json!({ "delta": raw })),
+            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
+        );
+        let mut opener = MockOpener { replies: VecDeque::new(), seen: Vec::new() };
+        runner.run(MemReader::from_str(&body), &mut opener, |_, _, _| None).unwrap();
+        assert!(opener.seen.is_empty());
+        let sink = runner.into_sink();
+        let content: String = sink
+            .events
+            .iter()
+            .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert!(content.contains("我继续核对。"));
+        assert!(!content.contains("DSML"));
+        let tool_event = sink
+            .events
+            .iter()
+            .find(|event| event["choices"][0]["delta"]["tool_calls"].is_array())
+            .expect("畸形标签也应还原为工具调用");
+        let calls = tool_event["choices"][0]["delta"]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 3);
+        for call in calls {
+            assert_eq!(call["function"]["name"], json!("Bash"));
+        }
+        let args = |idx: usize| -> Value {
+            serde_json::from_str(calls[idx]["function"]["arguments"].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(args(0), json!({ "command": "echo one" }));
+        assert_eq!(args(1), json!({ "command": "echo two" }));
+        assert_eq!(args(2), json!({ "command": "echo three" }));
+        assert_eq!(sink.events.last().unwrap()["choices"][0]["finish_reason"], json!("tool_calls"));
+    }
+
+    #[test]
     fn releases_dsml_text_when_native_tool_call_also_present() {
         let declared: HashSet<String> = ["bash".to_string()].into_iter().collect();
         let offered = vec![OfferedTool {

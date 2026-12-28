@@ -348,6 +348,37 @@ impl DsmlStreamFilter {
     }
 }
 
+fn parse_parameter_tag(tag: &Tag) -> Option<(String, Option<String>)> {
+    if tag.attrs.iter().any(|(k, _)| k != "name" && k != "string") {
+        return None;
+    }
+    let name = tag.attr("name").map(str::trim).unwrap_or("");
+    if name.is_empty() {
+        return None;
+    }
+    let string_mode = tag.attr("string").map(str::to_string);
+    if let Some(mode) = string_mode.as_deref() {
+        if !mode.is_empty()
+            && !mode.eq_ignore_ascii_case("true")
+            && !mode.eq_ignore_ascii_case("false")
+        {
+            return None;
+        }
+    }
+    Some((name.to_string(), string_mode))
+}
+
+fn parse_parameter_value(raw: &str, string_mode: Option<&str>) -> Option<Value> {
+    match string_mode {
+        Some(mode) if mode.eq_ignore_ascii_case("true") => Some(Value::String(raw.to_string())),
+        Some(mode) if mode.eq_ignore_ascii_case("false") || mode.is_empty() => {
+            Some(serde_json::from_str::<Value>(raw.trim()).unwrap_or_else(|_| Value::String(raw.to_string())))
+        }
+        None => Some(serde_json::from_str::<Value>(raw.trim()).unwrap_or_else(|_| Value::String(raw.to_string()))),
+        Some(_) => None,
+    }
+}
+
 /// 从暂存文本中解析所有完整的 DSML `invoke` 调用。
 ///
 /// 仅当至少解析出一个调用、所有调用均完整闭合且工具名被允许时返回 `Some((calls, rest))`；
@@ -377,6 +408,7 @@ pub fn parse_dsml_calls(
         let mut j = tag.end;
         let mut args = serde_json::Map::new();
         let mut seen_params = HashSet::new();
+        let mut current: Option<(String, Option<String>, usize)> = None;
         let mut closed_at: Option<usize> = None;
         while let Some(rel_lt) = text[j..].find('<') {
             let p = j + rel_lt;
@@ -386,6 +418,9 @@ pub fn parse_dsml_calls(
             };
             if t.name == "invoke" {
                 if t.closing {
+                    if current.is_some() {
+                        return None;
+                    }
                     closed_at = Some(t.end);
                     break;
                 }
@@ -393,52 +428,32 @@ pub fn parse_dsml_calls(
             }
             if t.name == "parameter" {
                 if t.closing {
-                    return None;
-                }
-                if t.attrs.iter().any(|(k, _)| k != "name" && k != "string") {
-                    return None;
-                }
-                let pname = t.attr("name").map(str::trim).unwrap_or("");
-                if pname.is_empty() || !seen_params.insert(pname.to_string()) {
-                    return None;
-                }
-                let string_mode = t.attr("string");
-
-                let mut k = t.end;
-                let mut value_close: Option<(usize, usize)> = None;
-                while let Some(rel2) = text[k..].find('<') {
-                    let cp = k + rel2;
-                    if let Some(ct) = parse_tag(text, cp) {
-                        if ct.name == "parameter" && ct.closing {
-                            value_close = Some((cp, ct.end));
-                            break;
-                        }
-                        if ct.name == "invoke" && ct.closing {
+                    let Some((pname, string_mode, value_start)) = current.take() else {
+                        return None;
+                    };
+                    let value = parse_parameter_value(&text[value_start..p], string_mode.as_deref())?;
+                    args.insert(pname, value);
+                    // 模型偶发把上一个参数的关闭标签与下一个参数的开启标签合并成
+                    // `</parameter name="params" string="false">`，带属性时同时开启下一个参数。
+                    if !t.attrs.is_empty() {
+                        let (next_name, next_mode) = parse_parameter_tag(&t)?;
+                        if !seen_params.insert(next_name.clone()) {
                             return None;
                         }
-                        k = ct.end;
-                        continue;
+                        current = Some((next_name, next_mode, t.end));
                     }
-                    k = cp + 1;
+                    j = t.end;
+                    continue;
                 }
-                let Some((value_end, after)) = value_close else {
+                if current.is_some() {
                     return None;
-                };
-                let raw = &text[t.end..value_end];
-                let value = match string_mode {
-                    Some(mode) if mode.eq_ignore_ascii_case("true") => {
-                        Value::String(raw.to_string())
-                    }
-                    Some(mode) if mode.eq_ignore_ascii_case("false") || mode.is_empty() => {
-                        serde_json::from_str::<Value>(raw.trim())
-                            .unwrap_or_else(|_| Value::String(raw.to_string()))
-                    }
-                    None => serde_json::from_str::<Value>(raw.trim())
-                        .unwrap_or_else(|_| Value::String(raw.to_string())),
-                    Some(_) => return None,
-                };
-                args.insert(pname.to_string(), value);
-                j = after;
+                }
+                let (pname, string_mode) = parse_parameter_tag(&t)?;
+                if !seen_params.insert(pname.clone()) {
+                    return None;
+                }
+                current = Some((pname, string_mode, t.end));
+                j = t.end;
                 continue;
             }
             if t.closing && matches!(t.name.as_str(), "calls" | "tool_calls" | "function_calls")
@@ -605,4 +620,22 @@ mod tests {
             json!({ "toolName": "Bash", "params": { "command": "echo \"a < b\"" } })
         );
     }
+    #[test]
+    fn parses_merged_parameter_close_tag_without_calls_open() {
+        let text = concat!(
+            "<｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">\n",
+            "<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">Bash</｜｜DSML｜｜ parameter name=\"params\" string=\"false\">{\"command\":\"echo hi\"}</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "</｜｜DSML｜｜ calls>",
+        );
+        let (calls, rest) = parse_dsml_calls(text, |name| name == "DeferExecuteTool")
+            .expect("合并关闭/参数标签且缺少 calls 开头的输出应解析成功");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].1,
+            json!({ "toolName": "Bash", "params": { "command": "echo hi" } })
+        );
+        assert_eq!(rest, "");
+    }
+
 }
