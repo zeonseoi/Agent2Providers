@@ -6,18 +6,17 @@
 //! - 客户端工具包装为 MCP server `"client"`（`mcp_tool_name` 为 map，不可为数组）；
 //! - 工具调用参数分片合并、`run_mcp` 解包与声明工具名对齐。
 //!
-//! 含图片消息先经 `images_v3` 上传为 image_id，再写入 `user_input/query`；上传失败时由 `chat.rs` 回退旧通道。
+//! 含图片消息由 `chat.rs` 留在 `llm_utils_chat`，本模块不发起外部图片上传域请求。
 
 use std::collections::{HashMap, HashSet};
 
-use agent2api_wasm_sdk::{json, Error, Result, Value};
+use agent2api_wasm_sdk::{json, Result, Value};
 
 use super::{
     agent_v3_crypto::SealedBody,
     agent_v3_tools::OfferedTool,
     catalog::Route,
-    credentials, endpoints, headers,
-    images_v3,
+    credentials, endpoints, headers, media,
     payload::Prepared,
     util,
 };
@@ -32,7 +31,7 @@ pub struct TaskRequest {
 fn build_v3_headers_inner(
     token: &str, uid: &str, device_id: &str, machine_id: &str, os_family: &str,
     trace: &str, span: &str, req_id: &str, trae_req_id: &str,
-    sealed: &SealedBody, helios: &str, medusa: &str,
+    sealed: Option<&SealedBody>, helios: Option<&str>, medusa: Option<&str>,
 ) -> Value {
     let (os_version, cpu) = match os_family {
         "mac" => ("macOS", "Apple"),
@@ -40,8 +39,13 @@ fn build_v3_headers_inner(
         _ => ("Windows 11 Pro", "Intel"),
     };
     let mut map = serde_json::Map::with_capacity(40);
+    let accept = if sealed.is_some() {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
     for (k, v) in [
-        ("content-type", "application/json"), ("accept", "text/event-stream"),
+        ("content-type", "application/json"), ("accept", accept),
         ("user-agent", "TraeClient/TTNet"), ("x-cloudide-token", token), ("x-ide-token", token),
         ("x-uid", uid), ("x-app-id", endpoints::APP_ID),
         ("app-version", endpoints::V3_CLIENT_VERSION), ("x-app-version", endpoints::V3_CLIENT_VERSION),
@@ -54,10 +58,19 @@ fn build_v3_headers_inner(
         ("x-harness", "1"), ("x-bridge-transport", "aha"), ("x-agent-host-type", "0"),
         ("x-lgw-req-sdk-type", "3"), ("x-custom-trace-id", trace),
         ("x-request-id", req_id), ("x-trae-request-id", trae_req_id),
-        ("x-request-pin", sealed.pin.as_str()), ("x-requested-at", sealed.at.as_str()),
-        ("x-requested-at-ms", sealed.at_ms.as_str()), ("x-helios", helios), ("x-medusa", medusa),
     ] {
         map.insert(k.to_string(), Value::String(v.to_string()));
+    }
+    if let Some(sealed) = sealed {
+        map.insert("x-request-pin".to_string(), Value::String(sealed.pin.clone()));
+        map.insert("x-requested-at".to_string(), Value::String(sealed.at.clone()));
+        map.insert("x-requested-at-ms".to_string(), Value::String(sealed.at_ms.clone()));
+    }
+    if let Some(helios) = helios {
+        map.insert("x-helios".to_string(), Value::String(helios.to_string()));
+    }
+    if let Some(medusa) = medusa {
+        map.insert("x-medusa".to_string(), Value::String(medusa.to_string()));
     }
     map.insert("authorization".to_string(), Value::String(format!("Cloud-IDE-JWT {token}")));
     map.insert("traceparent".to_string(), Value::String(format!("00-{trace}-{span}-01")));
@@ -91,9 +104,37 @@ pub fn v3_headers(secret: &Value, sealed: &SealedBody) -> Result<Value> {
         &span,
         &req_id,
         &trae_req_id,
-        sealed,
-        &helios,
-        &medusa,
+        Some(sealed),
+        Some(&helios),
+        Some(&medusa),
+    ))
+}
+
+/// 构造非流式 JSON 接口（如图片上传申请/提交）使用的官方客户端请求头。
+pub fn v3_json_headers(secret: &Value) -> Result<Value> {
+    let token = credentials::token(secret)?;
+    let trace = util::random_hex(16)?;
+    let span = util::random_hex(8)?;
+    let req_id = format!("req_{}", util::uuid()?);
+    let trae_req_id = util::uuid()?;
+    let os_family = headers::platform()?;
+    let uid = util::header(&util::text(secret, &["uid"]), 480)?;
+    let device_id = util::header(&util::text(secret, &["deviceId"]), 480)?;
+    let machine_id = util::header(&util::text(secret, &["machineId"]), 480)?;
+
+    Ok(build_v3_headers_inner(
+        &token,
+        &uid,
+        &device_id,
+        &machine_id,
+        os_family,
+        &trace,
+        &span,
+        &req_id,
+        &trae_req_id,
+        None,
+        None,
+        None,
     ))
 }
 
@@ -102,217 +143,6 @@ pub fn v3_headers(secret: &Value, sealed: &SealedBody) -> Result<Value> {
 /// 而原名自带 `-max` 的模型如 `qwen3-max` 保持原样）。
 pub fn base_model_name(route: &Route) -> &str {
     route.config_name.trim()
-}
-
-fn part_image_url(part: &Value) -> Option<String> {
-    let Value::Object(fields) = part else {
-        return None;
-    };
-    if let Some(raw) = fields.get("image_url") {
-        if let Some(url) = raw.as_str().filter(|u| !u.trim().is_empty()) {
-            return Some(url.trim().to_string());
-        }
-        if let Some(url) = raw
-            .get("url")
-            .and_then(Value::as_str)
-            .filter(|u| !u.trim().is_empty())
-        {
-            return Some(url.trim().to_string());
-        }
-    }
-    let kind = fields.get("type").and_then(Value::as_str).unwrap_or("");
-    if matches!(kind, "image_url" | "input_image" | "image") {
-        for key in ["url", "image", "data"] {
-            if let Some(url) = fields
-                .get(key)
-                .and_then(Value::as_str)
-                .filter(|u| !u.trim().is_empty())
-            {
-                return Some(url.trim().to_string());
-            }
-        }
-        if fields.contains_key("image_url") {
-            return Some(String::new());
-        }
-    }
-    None
-}
-
-fn part_text(part: &Value, images: &mut Vec<String>) -> String {
-    if let Some(s) = part.as_str() {
-        return s.to_string();
-    }
-    let Some(obj) = part.as_object() else {
-        return String::new();
-    };
-    if let Some(url) = part_image_url(part) {
-        if url.is_empty() {
-            return "[图片]".to_string();
-        }
-        images.push(url);
-        return format!("[图片 #{}]", images.len());
-    }
-    let kind = obj.get("type").and_then(Value::as_str);
-    if matches!(kind, Some("image_url" | "input_image" | "image")) {
-        return "[图片]".to_string();
-    }
-    if matches!(kind, Some("text" | "input_text" | "output_text"))
-        || (kind.is_none() && obj.contains_key("text"))
-    {
-        return obj
-            .get("text")
-            .or_else(|| obj.get("content"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-    }
-    if let Some(content) = obj.get("content") {
-        if content.is_array() || content.is_object() {
-            return content_text(Some(content), images);
-        }
-        if let Some(text) = content.as_str() {
-            return text.to_string();
-        }
-    }
-    String::new()
-}
-
-fn content_text(content: Option<&Value>, images: &mut Vec<String>) -> String {
-    let Some(content) = content else {
-        return String::new();
-    };
-    match content {
-        Value::Null => String::new(),
-        Value::String(s) => s.trim().to_string(),
-        Value::Array(parts) => parts
-            .iter()
-            .map(|part| part_text(part, images))
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_string(),
-        other => part_text(other, images).trim().to_string(),
-    }
-}
-
-pub struct FlattenedChat {
-    pub prompt: String,
-    pub system: String,
-    pub image_urls: Vec<String>,
-}
-
-/// 将 OpenAI 消息列表（或经 `payload::Prepared` 归一后的消息列表）扁平化为单一 prompt 与 system 文本。
-pub fn flatten_messages(messages: &[Value]) -> Option<FlattenedChat> {
-    let mut call_names: HashMap<String, String> = HashMap::new();
-    for msg in messages {
-        for call in msg
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let id = call.get("id").and_then(Value::as_str).unwrap_or("");
-            let name = call
-                .pointer("/function/name")
-                .or_else(|| call.pointer("/function_call/name"))
-                .or_else(|| call.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !id.is_empty() && !name.is_empty() {
-                call_names.insert(id.to_string(), name.to_string());
-            }
-        }
-    }
-
-    let mut blocks: Vec<String> = Vec::new();
-    let mut system: Vec<String> = Vec::new();
-    let mut image_urls: Vec<String> = Vec::new();
-    for msg in messages {
-        if !msg.is_object() {
-            continue;
-        }
-        let role = msg
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("user")
-            .to_ascii_lowercase();
-        let text = content_text(msg.get("content"), &mut image_urls);
-        match role.as_str() {
-            "system" | "developer" => {
-                if !text.is_empty() {
-                    system.push(text);
-                }
-            }
-            "user" => {
-                blocks.push(format!("User: {text}"));
-            }
-            "assistant" => {
-                let mut out = if text.is_empty() {
-                    "Assistant:".to_string()
-                } else {
-                    format!("Assistant: {text}")
-                };
-                for call in msg
-                    .get("tool_calls")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    let fn_obj = call
-                        .get("function")
-                        .or_else(|| call.get("function_call"))
-                        .unwrap_or(call);
-                    let name = fn_obj
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    let id = call.get("id").and_then(Value::as_str).unwrap_or("");
-                    let args = match fn_obj.get("arguments") {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(v) if !v.is_null() => v.to_string(),
-                        _ => String::new(),
-                    };
-                    out.push_str(&format!(
-                        "\n[Assistant called tool {name} (call_id={id}) with arguments: {args}]"
-                    ));
-                }
-                blocks.push(out);
-            }
-            "tool" | "function" => {
-                let id = msg
-                    .get("tool_call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let name = msg
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| call_names.get(id).cloned())
-                    .unwrap_or_default();
-                let name_part = if name.is_empty() {
-                    String::new()
-                } else {
-                    format!(", name={name}")
-                };
-                blocks.push(format!("Tool result (call_id={id}{name_part}):\n{text}"));
-            }
-            other => {
-                blocks.push(format!("{other}: {text}"));
-            }
-        }
-    }
-    if blocks.is_empty() {
-        return None;
-    }
-    Some(FlattenedChat {
-        prompt: blocks.join("\n\n"),
-        system: system.join("\n\n"),
-        image_urls,
-    })
 }
 
 /// 根据 `tools` 与 `tool_choice` 提取允许模型调用的客户端工具清单。
@@ -533,43 +363,32 @@ fn build_variables(
     Value::Object(map)
 }
 
-fn image_payloads(
-    prompt: &str,
-    image_ids: &[String],
-) -> Result<(String, Vec<Value>, String)> {
-    let mut query_items = vec![json!({ "type": "text", "data": { "content": prompt } })];
-    let mut messages = vec![json!({ "type": "text", "text_content": prompt })];
-    for image_id in image_ids {
-        query_items.push(json!({ "type": "image", "data": { "image_id": image_id } }));
-        messages.push(json!({ "type": "image", "image_id": image_id }));
-    }
-    let query = serde_json::to_string(&query_items)
-        .map_err(|_| Error::http(500, "Trae agent-v3 图片 query 序列化失败"))?;
-    Ok((query.clone(), messages, query))
-}
-
-/// 构造 `create_agent_task` 明文 JSON 体及本次工具解包上下文。
+/// 构造 `create_agent_task` 明文 JSON 体及本次工具解包上下文（支持本轮内联图片上传绑定）。
 pub fn build_task_request(
     prepared: &Prepared,
     secret: &Value,
     route: &Route,
     conversation_id: &str,
+    uploaded_images: &HashMap<String, String>,
 ) -> Result<Option<TaskRequest>> {
     let model = base_model_name(route);
     if model.is_empty() {
         return Ok(None);
     }
-    if prepared.has_images() && route.supports_images == Some(false) {
-        return Ok(None);
-    }
-    let Some(flat) = flatten_messages(prepared.messages()) else {
+    let sees = route.supports_images != Some(false);
+    let Some(flat) = media::flatten_messages(prepared.messages(), sees) else {
         return Ok(None);
     };
-    let FlattenedChat {
-        prompt,
-        system,
-        image_urls,
-    } = flat;
+    if flat.has_unuploadable {
+        return Ok(None);
+    }
+    let mut image_ids = Vec::with_capacity(flat.images.len());
+    for img in &flat.images {
+        let Some(id) = uploaded_images.get(&img.sha256) else {
+            return Ok(None);
+        };
+        image_ids.push(id.as_str());
+    }
     let token = credentials::token(secret)?;
     let now_ms = util::now()?;
     let os_family = headers::platform()?;
@@ -597,33 +416,24 @@ pub fn build_task_request(
         .collect();
     let (mcp_tool_list, mcp_tool_name, note) = build_mcp_tools(&offered);
     let prompt = if note.is_empty() {
-        prompt
+        flat.prompt
     } else {
-        format!("{}\n\n{note}", prompt)
+        format!("{}\n\n{note}", flat.prompt)
     };
-    let image_ids = if image_urls.is_empty() {
-        Vec::new()
-    } else {
-        match images_v3::resolve_images(secret, &image_urls) {
-            Ok(ids) => {
-                if ids.len() != image_urls.len() || ids.iter().any(|id| id.trim().is_empty()) {
-                    return Err(Error::http(502, "Trae agent-v3 图片上传结果不完整")
-                        .with_code("trae_image_upload_failed"));
-                }
-                ids
-            }
-            Err(error) if images_v3::is_fallback_error(&error) => return Ok(None),
-            Err(error) => return Err(error),
-        }
-    };
-    let (query, user_messages, user_input_query) = image_payloads(&prompt, &image_ids)?;
-    let variables = build_variables(secret, model, &prompt, &system, now_ms, os_family);
-    let raw_rules = if system.is_empty() {
+    let mut query_items = vec![json!({ "type": "text", "data": { "content": prompt } })];
+    let mut input_messages = vec![json!({ "type": "text", "text_content": prompt })];
+    for id in &image_ids {
+        query_items.push(json!({ "type": "image", "image_id": id }));
+        input_messages.push(json!({ "type": "image", "image_id": id }));
+    }
+    let query = Value::Array(query_items).to_string();
+    let variables = build_variables(secret, model, &prompt, &flat.system, now_ms, os_family);
+    let raw_rules = if flat.system.is_empty() {
         json!([])
     } else {
         json!([{
             "file_path": "SYSTEM_INSTRUCTIONS.md",
-            "content": system,
+            "content": flat.system,
             "rule_type": "always_apply",
         }])
     };
@@ -659,8 +469,8 @@ pub fn build_task_request(
             "user_input",
             json!({
                 "id": input_id,
-                "messages": user_messages,
-                "query": user_input_query,
+                "messages": input_messages,
+                "query": query,
             }),
         ),
         ("history_id_list", json!([])),
@@ -738,9 +548,9 @@ mod tests {
             "0123456789abcdef",
             "req_uuid",
             "trae_uuid",
-            &sealed,
-            "1:1766724000:abcdef0123456789",
-            "mAbCdEf123456",
+            Some(&sealed),
+            Some("1:1766724000:abcdef0123456789"),
+            Some("mAbCdEf123456"),
         );
         assert_eq!(h["user-agent"], json!("TraeClient/TTNet"));
         assert_eq!(h["content-type"], json!("application/json"));
@@ -802,7 +612,7 @@ mod tests {
         .expect("prepared ok");
 
         assert!(!prepared.has_images());
-        let flat = flatten_messages(prepared.messages()).expect("flatten ok");
+        let flat = media::flatten_messages(prepared.messages(), true).expect("flatten ok");
         assert_eq!(flat.system, "Be concise.");
         assert!(flat.prompt.contains("User: Check file"));
         assert!(flat
@@ -847,73 +657,4 @@ mod tests {
         };
         assert_eq!(base_model_name(&native_max), "qwen3-max");
     }
-
-    #[test]
-    fn flattens_image_parts_into_numbered_markers_and_collects_urls() {
-        let prepared = Prepared::new(
-            json!({
-                "messages": [
-                    {"role": "system", "content": "sys"},
-                    {"role": "user", "content": [
-                        {"type": "text", "text": "第一张"},
-                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
-                        {"type": "text", "text": "中间"},
-                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBB"}}
-                    ]},
-                    {"role": "assistant", "content": "收到", "tool_calls": [
-                        {"id": "c1", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}}
-                    ]},
-                    {"role": "tool", "tool_call_id": "c1", "content": [
-                        {"type": "text", "text": "工具截图"},
-                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,CCC"}}
-                    ]}
-                ]
-            }),
-            "sess-img",
-        )
-        .expect("prepared ok");
-        assert!(prepared.has_images());
-        let flat = flatten_messages(prepared.messages()).expect("flatten ok");
-        assert_eq!(flat.system, "sys");
-        assert_eq!(
-            flat.image_urls,
-            vec![
-                "data:image/png;base64,AAA".to_string(),
-                "data:image/png;base64,BBB".to_string(),
-                "data:image/png;base64,CCC".to_string(),
-            ]
-        );
-        assert!(
-            flat.prompt.contains("第一张\n[图片 #1]\n中间\n[图片 #2]"),
-            "图片编号占位应保留位置: {}",
-            flat.prompt
-        );
-        assert!(
-            flat.prompt.contains("Tool result (call_id=c1, name=screenshot):\n工具截图"),
-            "工具结果文本应保留: {}",
-            flat.prompt
-        );
-        assert!(
-            flat.prompt.contains("User: [图片 #3]"),
-            "工具结果里的图由 Prepared 移到后续 user 消息后仍要编号: {}",
-            flat.prompt
-        );
-        assert!(!flat.prompt.contains("base64,"), "base64 不应泄漏进提示词文本");
-    }
-
-    #[test]
-    fn image_payloads_attach_image_ids_to_query_and_messages() {
-        let (query, messages, user_input_query) =
-            image_payloads("图里写了什么", &["img-id-1".to_string()]).expect("构建图片载荷成功");
-        assert_eq!(query, user_input_query);
-        let parsed: Vec<Value> = serde_json::from_str(&query).expect("query 为 JSON 字符串");
-        assert_eq!(
-            parsed[0],
-            json!({"type": "text", "data": {"content": "图里写了什么"}})
-        );
-        assert_eq!(parsed[1], json!({"type": "image", "data": {"image_id": "img-id-1"}}));
-        assert_eq!(messages[0], json!({"type": "text", "text_content": "图里写了什么"}));
-        assert_eq!(messages[1], json!({"type": "image", "image_id": "img-id-1"}));
-    }
-
 }
