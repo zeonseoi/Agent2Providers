@@ -23,6 +23,8 @@ use super::{
 
 const TEMPLATE_JSON: &str = include_str!("v5_template.json");
 const INPUT_TOKEN_BUDGET: usize = 180_000;
+// 工具调用续轮会继续追加思考、工具搜索结果与提醒文本；预留空间避免越过上游 ~190k 压缩阈值。
+const CONTINUATION_HEADROOM: usize = 40_000;
 const OMITTED_NOTICE: &str = "[Earlier messages were omitted.]";
 const CUT_START_NOTICE: &str = "[The start of this message was omitted.]\n";
 
@@ -308,6 +310,19 @@ fn read_v5(
     }
 }
 
+fn fitted_token_budget(offered: &[OfferedTool]) -> usize {
+    let tool_bytes: usize = offered
+        .iter()
+        .map(|t| t.name.len() + t.description.len() + t.parameters.to_string().len() + 64)
+        .sum();
+    let tool_overhead = (tool_bytes.saturating_mul(35)).div_ceil(100).saturating_add(200);
+    let continuation_headroom = if offered.is_empty() { 0 } else { CONTINUATION_HEADROOM };
+    INPUT_TOKEN_BUDGET
+        .saturating_sub(tool_overhead)
+        .saturating_sub(continuation_headroom)
+        .max(INPUT_TOKEN_BUDGET / 4)
+}
+
 fn fit_v5(
     messages: &[Value],
     sees: bool,
@@ -318,14 +333,7 @@ fn fit_v5(
     if all.has_unuploadable {
         return all;
     }
-    let tool_bytes: usize = offered
-        .iter()
-        .map(|t| t.name.len() + t.description.len() + t.parameters.to_string().len() + 64)
-        .sum();
-    let tool_overhead = (tool_bytes.saturating_mul(35)).div_ceil(100).saturating_add(200);
-    let budget = INPUT_TOKEN_BUDGET
-        .saturating_sub(tool_overhead)
-        .max(INPUT_TOKEN_BUDGET / 4);
+    let budget = fitted_token_budget(offered);
     if estimate_tokens(&all.whole()) <= budget {
         return all;
     }
@@ -679,6 +687,21 @@ mod tests {
         assert_eq!(h["x-request-pin"], json!("0102030405060708"));
         assert!(h.get("x-helios").is_none());
         assert!(h.get("x-medusa").is_none());
+    }
+
+    #[test]
+    fn reserves_continuation_headroom_when_tools_are_offered() {
+        let offered = vec![OfferedTool {
+            name: "Bash".into(),
+            description: "x".repeat(4_000),
+            parameters: json!({ "type": "object", "properties": { "command": { "type": "string" } } }),
+        }];
+        let budget = fitted_token_budget(&offered);
+        assert!(fitted_token_budget(&[]) > INPUT_TOKEN_BUDGET - 1_000);
+        assert!(
+            budget + CONTINUATION_HEADROOM <= INPUT_TOKEN_BUDGET,
+            "带工具的请求必须为多轮续轮预留上下文空间"
+        );
     }
 
     #[test]
