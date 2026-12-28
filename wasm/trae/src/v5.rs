@@ -3,7 +3,7 @@
 //! 负责：
 //! - Trae CN 3.4.44（20261222）官方 v5 加密请求头（复用 `agent_v3_crypto::seal`）；
 //! - 隐藏模型别名映射（`Doubao_1_6` / `doubao-for-auto` → `Doubao-Seed-Code`）；
-//! - 长对话输入 token 预算裁剪（CJK 0.6 / 非 CJK 0.4，控制在 180k 以内避免触发 4026 压缩拒绝）；
+//! - 长对话输入 token 预算裁剪（CJK 0.9 / 非 CJK 0.4，控制在 60k 估算以内，为输出续写预留空间，避免触发 compaction_required）；
 //! - 客户端工具延迟加载协议封装（`ToolSearch` → `DeferExecuteTool`）与两步调用规则追加；
 //! - 本轮已上传图片 `image_id` 注入。
 
@@ -23,10 +23,12 @@ use super::{
 
 const TEMPLATE_JSON: &str = include_str!("v5_template.json");
 // 上游 context_config 给出 prompt_max_tokens=100000、v3_compaction_token_limit_ratio=0.9，
-// 即 prompt 约 90k token 就会返回 compaction_required（单次 max_tokens=16000）。
+// 单次 max_tokens=16000、output_length_recovery.max_continuations=3；prompt 与输出窗口合计约
+// 90k token 就会返回 compaction_required（本插件尚未实现 /api/agent/v5/compact 恢复）。
 // estimate_tokens 按字符偏保守（实测混合内容约为实际 token 的 1.5~1.7 倍），
-// 首轮输入（正文 + 工具 schema）按 88k 估算 token 控制，给续轮输出与工具搜索结果预留空间。
-const INPUT_TOKEN_BUDGET: usize = 88_000;
+// 首轮输入（正文 + 工具 schema）按 60k 估算 token 控制，给多次 16k 输出续写预留空间，
+// 避免续写累计后越过 compaction 阈值。
+const INPUT_TOKEN_BUDGET: usize = 60_000;
 const OMITTED_NOTICE: &str = "[Earlier messages were omitted.]";
 const CUT_START_NOTICE: &str = "[The start of this message was omitted.]\n";
 
@@ -700,8 +702,8 @@ mod tests {
         assert!(fitted_token_budget(&[]) <= INPUT_TOKEN_BUDGET);
         assert!(budget < INPUT_TOKEN_BUDGET, "工具 schema 也必须计入总预算");
         assert!(
-            INPUT_TOKEN_BUDGET < 90_000,
-            "首轮输入预算必须低于上游 90k 压缩阈值，为续轮输出与提醒留出空间"
+            INPUT_TOKEN_BUDGET <= 60_000,
+            "首轮输入估算预算需为多次 16k 输出续写预留空间，避免续写累计触发 compaction_required"
         );
     }
 

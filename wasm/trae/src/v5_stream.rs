@@ -652,10 +652,18 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                     ev.as_str(),
                     "output_text_delta"
                         | "reasoning_delta"
+                        | "reasoning_done"
+                        | "output_text_done"
                         | "tool_call_delta"
+                        | "tool_call_done"
                         | "request_completion"
                         | "error"
                         | "token_usage"
+                        | "queue_begin"
+                        | "request_wait_in_queue"
+                        | "queue_continue"
+                        | "queue_end"
+                        | "queue_model_recommendation"
                 ) {
                     last_progress = now;
                 } else if now.saturating_sub(last_progress) > STALL_TIMEOUT_MS {
