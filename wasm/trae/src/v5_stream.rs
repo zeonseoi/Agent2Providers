@@ -15,7 +15,7 @@ use super::{
     agent_v3_crypto,
     agent_v3_stream::StreamSink,
     agent_v3_tools::{declared_call, OfferedTool},
-    client, endpoints, errors,
+    client, dsml_calls::{parse_dsml_calls, DsmlStreamFilter}, endpoints, errors,
     stream::{apply_session_cache_backfill, zero_cache_read_tokens, SessionCacheUsage},
     util,
     v5::{self, V5ContinuationContext},
@@ -503,8 +503,19 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
         Err(self.fail_and_close(err))
     }
 
+    fn is_text_call_allowed(&self, name: &str) -> bool {
+        name == "ToolSearch"
+            || name == "DeferExecuteTool"
+            || self.declared.contains(name)
+            || self
+                .offered
+                .iter()
+                .any(|tool| tool.name.eq_ignore_ascii_case(name))
+    }
+
     fn consume_round<R: V5ChunkReader>(&mut self, reader: &mut R) -> Result<RoundResult> {
         let mut decoder = V5SseDecoder::default();
+        let mut text_filter = DsmlStreamFilter::new(!self.offered.is_empty());
         let mut finish: Option<&'static str> = None;
         let mut status = "completed".to_string();
         let mut usage: Option<Value> = None;
@@ -616,10 +627,13 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                         {
-                            if !delta.trim().is_empty() {
-                                runner.said_text = true;
+                            let visible = text_filter.push(delta);
+                            if !visible.is_empty() {
+                                if !visible.trim().is_empty() {
+                                    runner.said_text = true;
+                                }
+                                runner.emit_frame(json!({ "content": visible }), None, None)?;
                             }
-                            runner.emit_frame(json!({ "content": delta }), None, None)?;
                         }
                     }
                     "tool_call_delta" => {
@@ -667,6 +681,13 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                             }
                             slot.pieces.push(delta.to_string());
                         }
+                        let released = text_filter.release_for_native();
+                        if !released.is_empty() {
+                            if !released.trim().is_empty() {
+                                runner.said_text = true;
+                            }
+                            runner.emit_frame(json!({ "content": released }), None, None)?;
+                        }
                         runner.keepalive()?;
                     }
                     "token_usage" => usage = Some(parsed),
@@ -708,7 +729,9 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
             }
         }
 
-        let Some(finish) = finish else {
+        drop(process_frames);
+
+        let Some(mut finish) = finish else {
             if !status.is_empty() && !status.eq_ignore_ascii_case("completed") {
                 let safe_status: String = status
                     .chars()
@@ -727,6 +750,50 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                     .with_code("trae_missing_terminal"),
             );
         };
+
+        let mut trailing = text_filter.flush_pending();
+        if let Some(held) = text_filter.take_held() {
+            let parsed = if tool_slots.is_empty() && matches!(finish, "stop" | "tool_calls") {
+                parse_dsml_calls(&held, |name| self.is_text_call_allowed(name))
+            } else {
+                None
+            };
+            if let Some((calls, rest)) = parsed {
+                trailing.push_str(&rest);
+                for (idx, (name, args)) in calls.into_iter().enumerate() {
+                    if tool_slots.len() >= MAX_TOOL_SLOTS {
+                        return Err(Error::http(502, "Trae v5 工具调用数量超过限制"));
+                    }
+                    let argument_text =
+                        serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
+                    tool_bytes = tool_bytes.saturating_add(argument_text.len());
+                    if tool_bytes > MAX_TOOL_BUFFER {
+                        return Err(Error::http(502, "Trae v5 工具参数超过受控缓冲大小"));
+                    }
+                    let key = format!("dsml:{idx}");
+                    tool_order.push(key.clone());
+                    tool_slots.insert(
+                        key,
+                        ToolDeltaSlot {
+                            id: String::new(),
+                            name,
+                            pieces: vec![argument_text],
+                        },
+                    );
+                }
+                if finish != "tool_calls" {
+                    finish = "tool_calls";
+                }
+            } else {
+                trailing.push_str(&held);
+            }
+        }
+        if !trailing.is_empty() {
+            if !trailing.trim().is_empty() {
+                self.said_text = true;
+            }
+            self.emit_frame(json!({ "content": trailing }), None, None)?;
+        }
 
         Ok(RoundResult { finish, usage, tool_order, tool_slots, rejected_tools })
     }
@@ -905,5 +972,224 @@ mod tests {
         let err = runner.run(MemReader::from_str(body), &mut opener, |_, _, _| None).expect_err("non-completed status must fail");
         assert_eq!(err.code.as_deref(), Some("trae_v5_incomplete"));
         assert!(err.message.contains("compaction_required"));
+    }
+
+    #[test]
+    fn recovers_dsml_tool_calls_from_output_text() {
+        let declared: HashSet<String> = ["Bash".to_string(), "Read".to_string()].into_iter().collect();
+        let offered = vec![
+            OfferedTool {
+                name: "Bash".into(),
+                description: "run cmd".into(),
+                parameters: json!({ "type": "object", "properties": { "command": { "type": "string" } } }),
+            },
+            OfferedTool {
+                name: "Read".into(),
+                description: "read file".into(),
+                parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+            },
+        ];
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "deepseek-v4.1-flash-1214-max",
+            "umid-dsml",
+            &declared,
+            &offered,
+            &ctx,
+        )
+        .unwrap();
+
+        let tool_search = concat!(
+            "<｜｜DSML｜｜ calls>",
+            "<｜｜DSML｜｜ invoke name=\"ToolSearch\">",
+            "<｜｜DSML｜｜ parameter name=\"tool_names\" string=\"false\">[\"Bash\",\"Read\"]</｜｜DSML｜｜ parameter>",
+            "</｜｜DSML｜｜ invoke>",
+            "</｜｜DSML｜｜ calls>",
+        );
+        let defer = concat!(
+            "<｜｜DSML｜｜ calls>",
+            "<｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">",
+            "<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">Bash</｜｜DSML｜｜ parameter>",
+            "<｜｜DSML｜｜ parameter name=\"params\" string=\"false\">{\"command\":\"echo hi\"}</｜｜DSML｜｜ parameter>",
+            "</｜｜DSML｜｜ invoke>",
+            "</｜｜DSML｜｜ calls>",
+        );
+        let split = tool_search.find("ML").unwrap();
+        let round1 = format!(
+            "{}{}{}{}{}",
+            "event: context_config\ndata: {\"context_id\":\"ctx_dsml\"}\n\n",
+            format!("event: output_text_delta\ndata: {}\n\n", json!({ "delta": "准备执行。\n\n" })),
+            format!("event: output_text_delta\ndata: {}\n\n", json!({ "delta": &tool_search[..split] })),
+            format!("event: output_text_delta\ndata: {}\n\n", json!({ "delta": &tool_search[split..] })),
+            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
+        );
+        let round2 = format!(
+            "{}{}",
+            format!("event: output_text_delta\ndata: {}\n\n", json!({ "delta": defer })),
+            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
+        );
+
+        let mut opener = MockOpener { replies: VecDeque::from([MemReader::from_str(&round2)]), seen: Vec::new() };
+        runner.run(MemReader::from_str(&round1), &mut opener, |_, _, _| None).unwrap();
+
+        assert_eq!(opener.seen.len(), 1, "DSML ToolSearch 应触发自动工具发现续轮");
+        assert_eq!(opener.seen[0]["context_id"], json!("ctx_dsml"));
+        assert_eq!(opener.seen[0]["input"]["tool_results"]["results"][0]["tool_name"], json!("ToolSearch"));
+
+        let sink = runner.into_sink();
+        let all_content: String = sink
+            .events
+            .iter()
+            .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert!(all_content.contains("准备执行。"));
+        assert!(!all_content.contains("DSML"), "DSML 标记不得作为正文透传: {all_content}");
+
+        let tool_event = sink
+            .events
+            .iter()
+            .find(|event| event["choices"][0]["delta"]["tool_calls"].is_array())
+            .expect("应下发客户端工具调用");
+        let call = &tool_event["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(call["function"]["name"], json!("Bash"));
+        assert_eq!(
+            serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap(),
+            json!({ "command": "echo hi" })
+        );
+        assert_eq!(sink.events.last().unwrap()["choices"][0]["finish_reason"], json!("tool_calls"));
+    }
+
+    #[test]
+    fn keeps_unparseable_dsml_text_as_content() {
+        let declared: HashSet<String> = ["Bash".to_string()].into_iter().collect();
+        let offered = vec![OfferedTool {
+            name: "Bash".into(),
+            description: "run cmd".into(),
+            parameters: json!({ "type": "object", "properties": { "command": { "type": "string" } } }),
+        }];
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "deepseek-v4.1-flash-1214-max",
+            "umid-bad",
+            &declared,
+            &offered,
+            &ctx,
+        )
+        .unwrap();
+        let raw = concat!(
+            "<｜｜DSML｜｜ calls>",
+            "<｜｜DSML｜｜ invoke name=\"UnknownTool\">",
+            "<｜｜DSML｜｜ parameter name=\"x\" string=\"true\">1</｜｜DSML｜｜ parameter>",
+            "</｜｜DSML｜｜ invoke>",
+            "</｜｜DSML｜｜ calls>",
+        );
+        let body = format!(
+            "{}{}",
+            format!("event: output_text_delta\ndata: {}\n\n", json!({ "delta": raw })),
+            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
+        );
+        let mut opener = MockOpener { replies: VecDeque::new(), seen: Vec::new() };
+        runner.run(MemReader::from_str(&body), &mut opener, |_, _, _| None).unwrap();
+        assert!(opener.seen.is_empty());
+        let sink = runner.into_sink();
+        let content: String = sink
+            .events
+            .iter()
+            .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(content, raw);
+        assert!(sink.events.iter().all(|event| event["choices"][0]["delta"]["tool_calls"].is_null()));
+        assert_eq!(sink.events.last().unwrap()["choices"][0]["finish_reason"], json!("stop"));
+    }
+
+    #[test]
+    fn recovers_direct_declared_tool_from_dsml_without_continuation() {
+        let declared: HashSet<String> = ["Bash".to_string()].into_iter().collect();
+        let offered = vec![OfferedTool {
+            name: "Bash".into(),
+            description: "run cmd".into(),
+            parameters: json!({ "type": "object", "properties": { "command": { "type": "string" } } }),
+        }];
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "deepseek-v4.1-flash-1214-max",
+            "umid-direct",
+            &declared,
+            &offered,
+            &ctx,
+        )
+        .unwrap();
+        let raw = concat!(
+            "<｜｜DSML｜｜ calls>",
+            "<｜｜DSML｜｜ invoke name=\"Bash\">",
+            "<｜｜DSML｜｜ parameter name=\"command\" string=\"true\">echo hi</｜｜DSML｜｜ parameter>",
+            "</｜｜DSML｜｜ invoke>",
+            "</｜｜DSML｜｜ calls>",
+        );
+        let body = format!(
+            "{}{}",
+            format!("event: output_text_delta\ndata: {}\n\n", json!({ "delta": raw })),
+            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
+        );
+        let mut opener = MockOpener { replies: VecDeque::new(), seen: Vec::new() };
+        runner.run(MemReader::from_str(&body), &mut opener, |_, _, _| None).unwrap();
+        assert!(opener.seen.is_empty());
+        let sink = runner.into_sink();
+        let tool_event = sink
+            .events
+            .iter()
+            .find(|event| event["choices"][0]["delta"]["tool_calls"].is_array())
+            .expect("直接声明的工具也应从 DSML 还原");
+        let call = &tool_event["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(call["function"]["name"], json!("Bash"));
+        assert_eq!(
+            serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap(),
+            json!({ "command": "echo hi" })
+        );
+        assert_eq!(sink.events.last().unwrap()["choices"][0]["finish_reason"], json!("tool_calls"));
+    }
+
+    #[test]
+    fn releases_dsml_text_when_native_tool_call_also_present() {
+        let declared: HashSet<String> = ["bash".to_string()].into_iter().collect();
+        let offered = vec![OfferedTool {
+            name: "bash".into(),
+            description: "run cmd".into(),
+            parameters: json!({ "type": "object", "properties": { "command": { "type": "string" } } }),
+        }];
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "deepseek-v4.1-flash-1214-max",
+            "umid-native",
+            &declared,
+            &offered,
+            &ctx,
+        )
+        .unwrap();
+        let raw = "<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name=\"ToolSearch\"><｜｜DSML｜｜ parameter name=\"tool_names\" string=\"false\">[\"bash\"]</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>";
+        let body = format!(
+            "{}{}{}",
+            format!("event: output_text_delta\ndata: {}\n\n", json!({ "delta": format!("prose\n{raw}") })),
+            "event: tool_call_delta\ndata: {\"tool_call_id\":\"tc1\",\"tool_name\":\"bash\",\"arguments_delta\":\"{\\\"command\\\":\\\"echo hi\\\"}\"}\n\n",
+            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"tool_calls\"}\n\n",
+        );
+        let mut opener = MockOpener { replies: VecDeque::new(), seen: Vec::new() };
+        runner.run(MemReader::from_str(&body), &mut opener, |_, _, _| None).unwrap();
+        assert!(opener.seen.is_empty());
+        let sink = runner.into_sink();
+        let content: String = sink
+            .events
+            .iter()
+            .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert!(content.contains("prose"));
+        assert!(content.contains(raw));
+        assert!(sink.events.iter().any(|event| {
+            event["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == json!("bash")
+        }));
     }
 }

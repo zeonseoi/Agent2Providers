@@ -15,6 +15,7 @@ mod checkin;
 mod client;
 mod credentials;
 mod device;
+mod dsml_calls;
 mod endpoints;
 mod errors;
 mod events;
