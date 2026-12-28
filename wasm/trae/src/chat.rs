@@ -35,7 +35,7 @@ impl std::io::Write for HashWriter<'_> {
     }
 }
 
-/// 无工具且输出上限很小的一次性辅助请求（标题/摘要/输入建议）常与主对话共用网关会话标识；
+/// 无工具、无 assistant 历史且输出上限很小的一次性辅助请求（标题/摘要/输入建议）常与主对话共用网关会话标识；
 /// 继续复用上游 conversation_id 会让服务端 history 互相污染并并发干扰，故每次独立会话。
 fn is_auxiliary_request(body: &Value) -> bool {
     if body
@@ -59,7 +59,7 @@ fn is_auxiliary_request(body: &Value) -> bool {
         .is_some_and(|messages| {
             messages.iter().any(|message| {
                 let role = message.get("role").and_then(Value::as_str).unwrap_or("");
-                matches!(role, "tool" | "function")
+                matches!(role, "assistant" | "tool" | "function")
                     || message
                         .get("tool_calls")
                         .and_then(Value::as_array)
@@ -479,6 +479,19 @@ mod tests {
             ]
         });
         assert!(!is_auxiliary_request(&with_tool_history), "带工具历史的请求仍属主对话");
+
+        let multi_turn_short = json!({
+            "max_tokens": 256,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "再说一句"}
+            ]
+        });
+        assert!(
+            !is_auxiliary_request(&multi_turn_short),
+            "带 assistant 历史的多轮短输出对话仍属主对话"
+        );
 
         let no_limit = json!({
             "messages": [{"role": "user", "content": "hi"}]
