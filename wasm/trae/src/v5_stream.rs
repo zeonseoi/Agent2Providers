@@ -89,6 +89,7 @@ struct ToolDeltaSlot {
     id: String,
     name: String,
     pieces: Vec<String>,
+    from_text: bool,
 }
 
 struct RoundResult {
@@ -307,12 +308,19 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                 return Err(self.fail_and_close(err));
             }
 
-            let parsed: Vec<(String, String, Value)> = round
+            let parsed: Vec<(String, String, Value, bool)> = round
                 .tool_order
                 .iter()
                 .filter_map(|key| round.tool_slots.get(key))
                 .filter(|slot| !slot.name.is_empty())
-                .map(|slot| (slot.id.clone(), slot.name.clone(), merge_v5_args(&slot.pieces)))
+                .map(|slot| {
+                    (
+                        slot.id.clone(),
+                        slot.name.clone(),
+                        merge_v5_args(&slot.pieces),
+                        slot.from_text,
+                    )
+                })
                 .collect();
 
             let is_real = |name: &str| {
@@ -324,11 +332,11 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                                 .iter()
                                 .any(|t| t.name.eq_ignore_ascii_case(name))))
             };
-            let real: Vec<&(String, String, Value)> =
-                parsed.iter().filter(|(_, name, _)| is_real(name)).collect();
-            let searches: Vec<&(String, String, Value)> = parsed
+            let real: Vec<&(String, String, Value, bool)> =
+                parsed.iter().filter(|(_, name, _, _)| is_real(name)).collect();
+            let searches: Vec<&(String, String, Value, bool)> = parsed
                 .iter()
-                .filter(|(_, name, _)| name == "ToolSearch")
+                .filter(|(_, name, _, _)| name == "ToolSearch")
                 .collect();
 
             if round.finish == "tool_calls" && !searches.is_empty() && real.is_empty() {
@@ -336,8 +344,37 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                     let err = Error::http(502, "Trae v5 工具发现阶段缺少会话上下文，无法继续");
                     return Err(self.fail_and_close(err));
                 }
+                if searches.iter().all(|(_, _, _, from_text)| *from_text) {
+                    // DSML 文本还原的 ToolSearch 在上游没有对应的原生 assistant tool_call，
+                    // 不能发 tool_results（否则上游报 5300001），改为普通用户消息续轮。
+                    if self.tool_reject_retries >= MAX_TOOL_REJECT_RETRIES {
+                        let err = Error::http(502, "Trae v5 文本工具发现重试次数超过限制");
+                        return Err(self.fail_and_close(err));
+                    }
+                    let mut blocks = Vec::with_capacity(searches.len());
+                    for (_, _, args, _) in &searches {
+                        let names = extract_search_names(args);
+                        blocks.push(tool_search_text(&names, self.offered));
+                    }
+                    let reminder = format!(
+                        "Your previous turn wrote a ToolSearch call as plain text, so it was not executed as a structured tool call. Do not write tool calls as plain text or repeat the raw markup. ToolSearch has already been completed for this turn; the tool search results are:\n\n{}\n\nCall the needed tool now with DeferExecuteTool in exactly this form: DeferExecuteTool({{\"toolName\":\"<ToolName>\",\"params\":{{<arguments of the tool>}}}}).",
+                        blocks.join("\n\n")
+                    );
+                    let payload = self.build_continuation_payload(json!({
+                        "user_message": { "messages": [{ "type": "text", "text_content": reminder }] }
+                    }));
+                    reader = match opener.open(&payload) {
+                        Ok(next) => next,
+                        Err(err) => return Err(self.fail_and_close(err)),
+                    };
+                    self.tool_reject_retries += 1;
+                    continue;
+                }
                 let mut results = Vec::with_capacity(searches.len());
-                for (cid, _, args) in searches {
+                for (cid, _, args, from_text) in searches {
+                    if *from_text {
+                        continue;
+                    }
                     let names = extract_search_names(args);
                     let call_id = if cid.is_empty() {
                         format!("call_{}", self.sink.random_hex(8)?)
@@ -408,7 +445,7 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
             }
 
             let mut out_calls = Vec::new();
-            for (cid, name, args) in real {
+            for (cid, name, args, _) in real {
                 let (unwrapped_name, unwrapped_args) = if name == "DeferExecuteTool" {
                     let map = args.as_object();
                     let tn = map
@@ -660,7 +697,7 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                             tool_order.push(key.clone());
                             tool_slots.insert(
                                 key.clone(),
-                                ToolDeltaSlot { id: id.clone(), name: name.clone(), pieces: Vec::new() },
+                                ToolDeltaSlot { id: id.clone(), name: name.clone(), pieces: Vec::new(), from_text: false },
                             );
                         }
                         let slot = tool_slots.get_mut(&key).unwrap();
@@ -778,6 +815,7 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                             id: String::new(),
                             name,
                             pieces: vec![argument_text],
+                            from_text: true,
                         },
                     );
                 }
@@ -1035,7 +1073,15 @@ mod tests {
 
         assert_eq!(opener.seen.len(), 1, "DSML ToolSearch 应触发自动工具发现续轮");
         assert_eq!(opener.seen[0]["context_id"], json!("ctx_dsml"));
-        assert_eq!(opener.seen[0]["input"]["tool_results"]["results"][0]["tool_name"], json!("ToolSearch"));
+        assert!(
+            opener.seen[0]["input"]["tool_results"].is_null(),
+            "文本还原的 ToolSearch 没有上游原生 tool_call，不得伪造 tool_results 续轮"
+        );
+        let reminder = opener.seen[0]["input"]["user_message"]["messages"][0]["text_content"]
+            .as_str()
+            .expect("DSML ToolSearch 应以用户消息续轮");
+        assert!(reminder.contains("DeferExecuteTool"));
+        assert!(reminder.contains("Bash"));
 
         let sink = runner.into_sink();
         let all_content: String = sink
@@ -1051,6 +1097,67 @@ mod tests {
             .iter()
             .find(|event| event["choices"][0]["delta"]["tool_calls"].is_array())
             .expect("应下发客户端工具调用");
+        let call = &tool_event["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(call["function"]["name"], json!("Bash"));
+        assert_eq!(
+            serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap(),
+            json!({ "command": "echo hi" })
+        );
+        assert_eq!(sink.events.last().unwrap()["choices"][0]["finish_reason"], json!("tool_calls"));
+    }
+
+    #[test]
+    fn dsml_tool_search_then_native_defer_execute_completes_without_tool_results() {
+        let declared: HashSet<String> = ["Bash".to_string()].into_iter().collect();
+        let offered = vec![OfferedTool {
+            name: "Bash".into(),
+            description: "run cmd".into(),
+            parameters: json!({ "type": "object", "properties": { "command": { "type": "string" } } }),
+        }];
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "deepseek-v4.1-flash-1214-max",
+            "umid-dsml-native",
+            &declared,
+            &offered,
+            &ctx,
+        )
+        .unwrap();
+        let tool_search = concat!(
+            "<｜｜DSML｜｜ calls>",
+            "<｜｜DSML｜｜ invoke name=\"ToolSearch\">",
+            "<｜｜DSML｜｜ parameter name=\"tool_names\" string=\"false\">[\"Bash\"]</｜｜DSML｜｜ parameter>",
+            "</｜｜DSML｜｜ invoke>",
+            "</｜｜DSML｜｜ calls>",
+        );
+        let round1 = format!(
+            "{}{}{}",
+            "event: context_config\ndata: {\"context_id\":\"ctx_dsml_native\"}\n\n",
+            format!("event: output_text_delta\ndata: {}\n\n", json!({ "delta": tool_search })),
+            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
+        );
+        let round2 = concat!(
+            "event: tool_call_delta\ndata: {\"tool_call_id\":\"tc_native\",\"tool_name\":\"DeferExecuteTool\",\"arguments_delta\":\"{\\\"toolName\\\":\\\"Bash\\\",\\\"params\\\":{\\\"command\\\":\\\"echo hi\\\"}}\"}\n\n",
+            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"tool_calls\"}\n\n",
+        );
+        let mut opener = MockOpener {
+            replies: VecDeque::from([MemReader::from_str(round2)]),
+            seen: Vec::new(),
+        };
+        runner.run(MemReader::from_str(&round1), &mut opener, |_, _, _| None).unwrap();
+        assert_eq!(opener.seen.len(), 1);
+        assert!(opener.seen[0]["input"]["tool_results"].is_null());
+        let reminder = opener.seen[0]["input"]["user_message"]["messages"][0]["text_content"]
+            .as_str()
+            .expect("应以用户消息续轮");
+        assert!(reminder.contains("DeferExecuteTool"));
+        let sink = runner.into_sink();
+        let tool_event = sink
+            .events
+            .iter()
+            .find(|event| event["choices"][0]["delta"]["tool_calls"].is_array())
+            .expect("续轮后的原生 DeferExecuteTool 应下发客户端工具调用");
         let call = &tool_event["choices"][0]["delta"]["tool_calls"][0];
         assert_eq!(call["function"]["name"], json!("Bash"));
         assert_eq!(
