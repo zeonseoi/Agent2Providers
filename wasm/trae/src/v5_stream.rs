@@ -4,6 +4,7 @@
 //! - 实时透传 `reasoning_delta` / `output_text_delta`（首帧发出后绝不重放）；
 //! - 自动完成 `ToolSearch` 工具发现轮次、`DeferExecuteTool` 解包与裸名工具拒绝提醒续问；
 //! - 纯推理无正文且无工具调用时同上下文续问（最多 3 次）；
+//! - 上游 987 输出窗口耗尽时按 `output_length_continuation` 续写同一轮回答（最多按策略继续 3 次）；
 //! - 仅收到 `progress_notice` 且 90 秒无有效进展时主动报 `400 trae_v5_stall`；
 //! - 流结束前按本轮 `user_message_id` 回填真实提示词缓存命中数。
 
@@ -28,6 +29,7 @@ use super::{
 const MAX_ROUNDS: usize = 10;
 const MAX_THOUGHT_RETRIES: usize = 3;
 const MAX_TOOL_REJECT_RETRIES: usize = 2;
+const DEFAULT_MAX_OUTPUT_LENGTH_CONTINUATIONS: usize = 3;
 const MAX_TOOL_SLOTS: usize = 512;
 const MAX_TOOL_BUFFER: usize = 4 * 1024 * 1024;
 const MAX_REASONING_BUFFER: usize = 8 * 1024 * 1024;
@@ -94,10 +96,46 @@ struct ToolDeltaSlot {
 
 struct RoundResult {
     finish: &'static str,
-    usage: Option<Value>,
     tool_order: Vec<String>,
     tool_slots: HashMap<String, ToolDeltaSlot>,
     rejected_tools: Vec<String>,
+}
+
+/// 解析上游 987「exceeded output window」错误：仅在允许续写且提供 partial_history_id 时返回该 id。
+fn output_length_partial_id(parsed: &Value) -> Option<String> {
+    if parsed.get("code").and_then(util::integer) != Some(987) {
+        return None;
+    }
+    if let Some(action) = parsed
+        .get("recovery_action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !action.eq_ignore_ascii_case("continue") {
+            return None;
+        }
+    }
+    parsed
+        .pointer("/output_length/partial_history_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn history_output_length_request_id(parsed: &Value) -> Option<String> {
+    let meta = parsed.pointer("/history/metadata")?;
+    let owned = match meta {
+        Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+        _ => None,
+    };
+    let meta = owned.as_ref().unwrap_or(meta);
+    meta.get("v5_output_length_request_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn has_at_least_chars(text: &str, min: usize) -> bool {
@@ -124,6 +162,9 @@ pub struct V5Runner<'a, S: StreamSink> {
     usage_agg: UsageAgg,
     think_retries: usize,
     tool_reject_retries: usize,
+    output_length_enabled: bool,
+    max_output_length_continuations: usize,
+    output_length_request_id: String,
 }
 
 impl<'a, S: StreamSink> V5Runner<'a, S> {
@@ -157,6 +198,9 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
             usage_agg: UsageAgg::default(),
             think_retries: 0,
             tool_reject_retries: 0,
+            output_length_enabled: true,
+            max_output_length_continuations: DEFAULT_MAX_OUTPUT_LENGTH_CONTINUATIONS,
+            output_length_request_id: String::new(),
         })
     }
 
@@ -250,6 +294,18 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
         Ok(delta.to_string())
     }
 
+    fn remember_output_length_policy(&mut self, parsed: &Value) {
+        let Some(policy) = parsed.pointer("/model/output_length_recovery") else {
+            return;
+        };
+        if let Some(enabled) = policy.get("enabled").and_then(Value::as_bool) {
+            self.output_length_enabled = enabled;
+        }
+        if let Some(max) = policy.get("max_continuations").and_then(util::integer) {
+            self.max_output_length_continuations = max.clamp(0, 10) as usize;
+        }
+    }
+
     fn build_continuation_payload(&self, input: Value) -> Value {
         json!({
             "context_id": self.context_id,
@@ -296,13 +352,10 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
     {
         let mut reader = initial;
         for _round in 0..MAX_ROUNDS {
-            let round = match self.consume_round(&mut reader) {
+            let round = match self.consume_round(&mut reader, opener) {
                 Ok(r) => r,
                 Err(err) => return Err(self.fail_and_close(err)),
             };
-            if let Some(usage) = round.usage {
-                self.usage_agg.add_round(&usage);
-            }
             if round.finish == "content_filter" {
                 let err = errors::upstream(403, &json!({ "providerCode": "trae_content_blocked" }));
                 return Err(self.fail_and_close(err));
@@ -550,19 +603,28 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                 .any(|tool| tool.name.eq_ignore_ascii_case(name))
     }
 
-    fn consume_round<R: V5ChunkReader>(&mut self, reader: &mut R) -> Result<RoundResult> {
-        let mut decoder = V5SseDecoder::default();
+    fn consume_round<R, O>(&mut self, reader: &mut R, opener: &mut O) -> Result<RoundResult>
+    where
+        R: V5ChunkReader,
+        O: V5ContinuationOpener<Reader = R>,
+    {
         let mut text_filter = DsmlStreamFilter::new(!self.offered.is_empty());
         let mut finish: Option<&'static str> = None;
         let mut status = "completed".to_string();
-        let mut usage: Option<Value> = None;
         let mut tool_order: Vec<String> = Vec::new();
         let mut tool_slots: HashMap<String, ToolDeltaSlot> = HashMap::new();
         let mut tool_bytes: usize = 0;
         let mut rejected_tools: Vec<String> = Vec::new();
-        let mut last_progress = self.sink.now_ms()?;
+        let mut output_length_retries = 0usize;
 
-        let mut process_frames = |runner: &mut Self, frames: Vec<(String, String)>| -> Result<bool> {
+        loop {
+            let mut decoder = V5SseDecoder::default();
+            let mut last_progress = self.sink.now_ms()?;
+            let mut recover_partial: Option<String> = None;
+            let mut stopped = false;
+
+            {
+                let mut process_frames = |runner: &mut Self, frames: Vec<(String, String)>| -> Result<bool> {
             for (raw_event, raw_data) in frames {
                 let data_trimmed = raw_data.trim();
                 if data_trimmed.is_empty() || data_trimmed == "[DONE]" {
@@ -604,7 +666,19 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                 }
 
                 match ev.as_str() {
-                    "error" => return Err(errors::upstream(200, &parsed)),
+                    "error" => {
+                        if let Some(partial) = output_length_partial_id(&parsed) {
+                            if runner.output_length_enabled
+                                && output_length_retries < runner.max_output_length_continuations
+                                && !runner.output_length_request_id.is_empty()
+                                && !runner.context_id.is_empty()
+                            {
+                                recover_partial = Some(partial);
+                                return Ok(true);
+                            }
+                        }
+                        return Err(errors::upstream(200, &parsed));
+                    }
                     "context_config" => {
                         if runner.context_id.is_empty() {
                             if let Some(cid) = parsed
@@ -616,6 +690,7 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                                 runner.context_id = cid.to_string();
                             }
                         }
+                        runner.remember_output_length_policy(&parsed);
                     }
                     "history" => {
                         if let Some(hid) = parsed
@@ -627,6 +702,9 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                             if !runner.history_ids.iter().any(|existing| existing == hid) {
                                 runner.history_ids.push(hid.to_string());
                             }
+                        }
+                        if let Some(request_id) = history_output_length_request_id(&parsed) {
+                            runner.output_length_request_id = request_id;
                         }
                         let src = parsed
                             .pointer("/history/source")
@@ -727,7 +805,7 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                         }
                         runner.keepalive()?;
                     }
-                    "token_usage" => usage = Some(parsed),
+                    "token_usage" => runner.usage_agg.add_round(&parsed),
                     "request_completion" => {
                         if let Some(st) = parsed
                             .get("status")
@@ -749,24 +827,42 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                 }
             }
             Ok(false)
-        };
+                };
 
-        let mut stopped = false;
-        while !stopped {
-            match reader.next_chunk()? {
-                Some(bytes) => {
-                    let frames = decoder.push(&bytes)?;
-                    stopped = process_frames(self, frames)?;
-                }
-                None => {
-                    let frames = decoder.finish()?;
-                    let _ = process_frames(self, frames)?;
-                    break;
+                while !stopped {
+                    match reader.next_chunk()? {
+                        Some(bytes) => {
+                            let frames = decoder.push(&bytes)?;
+                            stopped = process_frames(self, frames)?;
+                        }
+                        None => {
+                            let frames = decoder.finish()?;
+                            let _ = process_frames(self, frames)?;
+                            break;
+                        }
+                    }
                 }
             }
-        }
 
-        drop(process_frames);
+            let Some(partial_history_id) = recover_partial else {
+                break;
+            };
+
+            // 上游单次输出窗口耗尽（987）：带上 partial_history_id 与源请求 id 续写同一轮回答。
+            if !self.history_ids.iter().any(|existing| existing == &partial_history_id) {
+                self.history_ids.push(partial_history_id.clone());
+            }
+            let payload = self.build_continuation_payload(json!({
+                "output_length_continuation": {
+                    "partial_history_id": partial_history_id,
+                    "source_request_id": self.output_length_request_id,
+                }
+            }));
+            *reader = opener.open(&payload)?;
+            output_length_retries += 1;
+            finish = None;
+            status = "completed".to_string();
+        }
 
         let Some(mut finish) = finish else {
             if !status.is_empty() && !status.eq_ignore_ascii_case("completed") {
@@ -833,7 +929,7 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
             self.emit_frame(json!({ "content": trailing }), None, None)?;
         }
 
-        Ok(RoundResult { finish, usage, tool_order, tool_slots, rejected_tools })
+        Ok(RoundResult { finish, tool_order, tool_slots, rejected_tools })
     }
 }
 
@@ -998,6 +1094,116 @@ mod tests {
         runner2.run(MemReader::from_str(bad_r1), &mut opener2, |_, _, _| None).unwrap();
         assert_eq!(opener2.seen.len(), 1);
         assert!(runner2.into_sink().events.iter().any(|e| e["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == json!("bash")));
+    }
+
+    #[test]
+    fn recovers_output_length_987_with_output_length_continuation() {
+        let declared = HashSet::new();
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "DeepSeek-Flash",
+            "umid-outlen",
+            &declared,
+            &[],
+            &ctx,
+        )
+        .unwrap();
+
+        let first = format!(
+            "{}{}{}{}{}{}{}",
+            "event: context_config\ndata: {\"context_id\":\"ctx_ol\",\"model\":{\"output_length_recovery\":{\"enabled\":true,\"max_continuations\":3}}}\n\n",
+            "event: history\ndata: {\"history\":{\"history_id\":\"h1\"}}\n\n",
+            format!(
+                "event: reasoning_delta\ndata: {}\n\n",
+                json!({ "delta": "thinking part" })
+            ),
+            format!(
+                "event: output_text_delta\ndata: {}\n\n",
+                json!({ "delta": "这是" })
+            ),
+            "event: token_usage\ndata: {\"prompt_tokens\":44092,\"completion_tokens\":16000,\"reasoning_tokens\":16000,\"cache_read_input_tokens\":0}\n\n",
+            "event: history\ndata: {\"history\":{\"history_id\":\"h2\",\"metadata\":{\"v5_output_length_request_id\":\"req_src123\"}}}\n\n",
+            "event: error\ndata: {\"code\":987,\"message\":\"exceeded output window\",\"output_length\":{\"partial_history_id\":\"h2\"},\"recovery_action\":\"continue\"}\n\n",
+        );
+        let second = format!(
+            "{}{}{}",
+            format!(
+                "event: output_text_delta\ndata: {}\n\n",
+                json!({ "delta": "续写后的回答" })
+            ),
+            "event: token_usage\ndata: {\"prompt_tokens\":60100,\"completion_tokens\":120,\"cache_read_input_tokens\":0}\n\n",
+            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
+        );
+        let mut opener = MockOpener {
+            replies: VecDeque::from([MemReader::from_str(&second)]),
+            seen: Vec::new(),
+        };
+        runner.run(MemReader::from_str(&first), &mut opener, |_, _, _| None).unwrap();
+
+        assert_eq!(opener.seen.len(), 1);
+        let payload = &opener.seen[0];
+        assert_eq!(payload["context_id"], json!("ctx_ol"));
+        assert_eq!(payload["history_id_list"], json!(["h1", "h2"]));
+        assert_eq!(
+            payload["input"]["output_length_continuation"]["partial_history_id"],
+            json!("h2")
+        );
+        assert_eq!(
+            payload["input"]["output_length_continuation"]["source_request_id"],
+            json!("req_src123")
+        );
+        assert_eq!(payload["output_length_recovery_supported"], json!(true));
+
+        let sink = runner.into_sink();
+        let content: String = sink
+            .events
+            .iter()
+            .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(content, "这是续写后的回答");
+        let finish = sink.events.last().unwrap();
+        assert_eq!(finish["choices"][0]["finish_reason"], json!("stop"));
+        assert_eq!(finish["usage"]["prompt_tokens"], json!(44092));
+        assert_eq!(finish["usage"]["completion_tokens"], json!(16120));
+        assert!(
+            !sink.events.iter().any(|event| event["choices"][0]["delta"]["content"] == json!("987")),
+            "不应把 987 错误正文下发给客户端"
+        );
+    }
+
+    #[test]
+    fn stops_output_length_recovery_at_policy_limit() {
+        let declared = HashSet::new();
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "DeepSeek-Flash",
+            "umid-outlen-limit",
+            &declared,
+            &[],
+            &ctx,
+        )
+        .unwrap();
+        let repeated_error = concat!(
+            "event: history\ndata: {\"history\":{\"history_id\":\"h2\",\"metadata\":{\"v5_output_length_request_id\":\"req_src123\"}}}\n\n",
+            "event: error\ndata: {\"code\":987,\"message\":\"exceeded output window\",\"output_length\":{\"partial_history_id\":\"h2\"},\"recovery_action\":\"continue\"}\n\n",
+        );
+        let first = format!(
+            "{}{}{}",
+            "event: context_config\ndata: {\"context_id\":\"ctx_ol\",\"model\":{\"output_length_recovery\":{\"enabled\":true,\"max_continuations\":1}}}\n\n",
+            format!("event: reasoning_delta\ndata: {}\n\n", json!({ "delta": "thinking" })),
+            repeated_error,
+        );
+        let mut opener = MockOpener {
+            replies: VecDeque::from([MemReader::from_str(repeated_error)]),
+            seen: Vec::new(),
+        };
+        let err = runner
+            .run(MemReader::from_str(&first), &mut opener, |_, _, _| None)
+            .expect_err("超过 max_continuations 后应返回上游 987 错误");
+        assert_eq!(opener.seen.len(), 1, "只能按策略续写一次");
+        assert!(err.message.contains("业务码 987"), "unexpected error: {}", err.message);
     }
 
     #[test]

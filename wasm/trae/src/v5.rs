@@ -22,9 +22,11 @@ use super::{
 };
 
 const TEMPLATE_JSON: &str = include_str!("v5_template.json");
-const INPUT_TOKEN_BUDGET: usize = 180_000;
-// 工具调用续轮会继续追加思考、工具搜索结果与提醒文本；预留空间避免越过上游 ~190k 压缩阈值。
-const CONTINUATION_HEADROOM: usize = 40_000;
+// 上游 context_config 给出 prompt_max_tokens=100000、v3_compaction_token_limit_ratio=0.9，
+// 即 prompt 约 90k token 就会返回 compaction_required（单次 max_tokens=16000）。
+// estimate_tokens 按字符偏保守（实测混合内容约为实际 token 的 1.5~1.7 倍），
+// 首轮输入（正文 + 工具 schema）按 88k 估算 token 控制，给续轮输出与工具搜索结果预留空间。
+const INPUT_TOKEN_BUDGET: usize = 88_000;
 const OMITTED_NOTICE: &str = "[Earlier messages were omitted.]";
 const CUT_START_NOTICE: &str = "[The start of this message was omitted.]\n";
 
@@ -172,9 +174,9 @@ fn char_token_tenths(ch: char) -> usize {
         || (0xFE30..=0xFE4F).contains(&code)
         || (0xFF00..=0xFFEF).contains(&code)
     {
-        6 // 0.6 token/char
+        9 // 0.9 token/char（中文密集时按实际 token 上界估算）
     } else {
-        4 // 0.4 token/char（覆盖代码/JSON/工具输出密度，防止越过 ~190k compaction 阈值）
+        4 // 0.4 token/char（覆盖代码/JSON/工具输出密度，防止越过 ~90k compaction 阈值）
     }
 }
 
@@ -316,10 +318,8 @@ fn fitted_token_budget(offered: &[OfferedTool]) -> usize {
         .map(|t| t.name.len() + t.description.len() + t.parameters.to_string().len() + 64)
         .sum();
     let tool_overhead = (tool_bytes.saturating_mul(35)).div_ceil(100).saturating_add(200);
-    let continuation_headroom = if offered.is_empty() { 0 } else { CONTINUATION_HEADROOM };
     INPUT_TOKEN_BUDGET
         .saturating_sub(tool_overhead)
-        .saturating_sub(continuation_headroom)
         .max(INPUT_TOKEN_BUDGET / 4)
 }
 
@@ -690,22 +690,23 @@ mod tests {
     }
 
     #[test]
-    fn reserves_continuation_headroom_when_tools_are_offered() {
+    fn reserves_tool_and_continuation_headroom_within_upstream_compaction_limit() {
         let offered = vec![OfferedTool {
             name: "Bash".into(),
             description: "x".repeat(4_000),
             parameters: json!({ "type": "object", "properties": { "command": { "type": "string" } } }),
         }];
         let budget = fitted_token_budget(&offered);
-        assert!(fitted_token_budget(&[]) > INPUT_TOKEN_BUDGET - 1_000);
+        assert!(fitted_token_budget(&[]) <= INPUT_TOKEN_BUDGET);
+        assert!(budget < INPUT_TOKEN_BUDGET, "工具 schema 也必须计入总预算");
         assert!(
-            budget + CONTINUATION_HEADROOM <= INPUT_TOKEN_BUDGET,
-            "带工具的请求必须为多轮续轮预留上下文空间"
+            INPUT_TOKEN_BUDGET < 90_000,
+            "首轮输入预算必须低于上游 90k 压缩阈值，为续轮输出与提醒留出空间"
         );
     }
 
     #[test]
-    fn fits_dense_long_conversation_within_180k_budget() {
+    fn fits_dense_long_conversation_within_budget() {
         let dense = r#"{"k":1234567890,"v":"abcdefghij"},"#.repeat(8_000);
         let mut messages = vec![json!({ "role": "user", "content": "the main task" })];
         for i in 0..6 {
