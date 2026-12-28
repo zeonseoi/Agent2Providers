@@ -396,7 +396,11 @@ pub fn parse_dsml_calls(
             cursor = pos + 1;
             continue;
         };
-        if tag.closing || tag.name != "invoke" {
+        // 模型偶发把后续 invoke 的开标签写成 `</DSML invoke name="...">`（多了 `/`）；
+        // 合法闭合的 invoke 不会带 name 属性，因此带 name 的闭合形态按开标签容错解析。
+        let malformed_open =
+            tag.closing && tag.attr("name").is_some_and(|name| !name.trim().is_empty());
+        if (tag.closing && !malformed_open) || tag.name != "invoke" {
             cursor = tag.end;
             continue;
         }
@@ -417,7 +421,9 @@ pub fn parse_dsml_calls(
                 continue;
             };
             if t.name == "invoke" {
-                if t.closing {
+                let next_malformed_open = t.closing
+                    && t.attr("name").is_some_and(|name| !name.trim().is_empty());
+                if t.closing && !next_malformed_open {
                     if current.is_some() {
                         return None;
                     }
@@ -429,6 +435,11 @@ pub fn parse_dsml_calls(
             if t.name == "parameter" {
                 if t.closing {
                     let Some((pname, string_mode, value_start)) = current.take() else {
+                        // 模型偶发多写一个孤立的 </parameter>，忽略而不废弃整批调用。
+                        if t.attrs.is_empty() {
+                            j = t.end;
+                            continue;
+                        }
                         return None;
                     };
                     let value = parse_parameter_value(&text[value_start..p], string_mode.as_deref())?;
@@ -638,4 +649,46 @@ mod tests {
         assert_eq!(rest, "");
     }
 
+    #[test]
+    fn parses_malformed_slash_invoke_and_stray_parameter_close() {
+        let text = concat!(
+            "<｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">\n",
+            "<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">Bash</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"params\" string=\"false\">{\"command\":\"echo one\"}</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "</｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">\n",
+            "<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">Bash</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"params\" string=\"false\">{\"command\":\"echo two\"}</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "</｜｜DSML｜｜ calls>",
+        );
+        let (calls, rest) = parse_dsml_calls(text, |name| name == "DeferExecuteTool")
+            .expect("带错误斜杠开标签与多余闭合标签的多个 invoke 也应全部还原");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1].1,
+            json!({ "toolName": "Bash", "params": { "command": "echo two" } })
+        );
+        assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn parses_malformed_dsml_inside_stream_filter_roundtrip() {
+        let mut filter = DsmlStreamFilter::new(true);
+        let raw = concat!(
+            "<｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">\n",
+            "<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">Bash</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"params\" string=\"false\">{\"command\":\"pwd\"}</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "</｜｜DSML｜｜ calls>",
+        );
+        assert_eq!(filter.push(raw), "");
+        let held = filter.take_held().expect("应暂存 DSML 文本");
+        let (calls, rest) = parse_dsml_calls(&held, |name| name == "DeferExecuteTool").expect("应还原工具调用");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, json!({ "toolName": "Bash", "params": { "command": "pwd" } }));
+        assert_eq!(rest, "");
+    }
 }
