@@ -18,6 +18,10 @@ pub const LEGACY_SUFFIX: &str = "-solo";
 pub const LEGACY_MAX_SUFFIX: &str = "-solo-max";
 /// 新 Max 变体后缀：`<config>-max`。基础模型保持 dev 档，Max 必须显式选择。
 pub const MAX_SUFFIX: &str = "-max";
+/// Trae 把整段对话扁平化为单条 prompt，上游单次约 500KB 字节硬限制；按 400 KiB 预算
+/// 以 4 字节/token 保守折算成对外声明的上下文窗口，让读取模型窗口的客户端提前自动压缩。
+const ADVERTISED_CONTEXT_WINDOW_TOKENS: i64 =
+    (super::media::PROMPT_BUDGET_BYTES / 4) as i64;
 pub const CHAT_FUNCTIONS: [&str; 9] = [
     "chat_v3",
     "solo_work_lite",
@@ -269,7 +273,12 @@ pub fn parse(groups: &[Value]) -> Catalog {
                     "name".to_string(),
                     json!(format!("{} (Max)", display_name(entry))),
                 );
-                object.insert("maxInputTokens".to_string(), json!(route.max_window));
+                object.insert(
+                    "maxInputTokens".to_string(),
+                    json!(route
+                        .max_window
+                        .map(|window| window.min(ADVERTISED_CONTEXT_WINDOW_TOKENS))),
+                );
                 // 网关用它确认 `<id>-max` 是本插件合成的 Max 档，而不是同名的
                 // 真实上游模型（撞名时更安全）。
                 object.insert("traeMax".to_string(), json!(true));
@@ -461,7 +470,10 @@ fn catalog_entry(id: &str, entry: &Value) -> Value {
     });
     if let Some(object) = item.as_object_mut() {
         if let Some(context) = context_window(entry, "dev") {
-            object.insert("maxInputTokens".to_string(), json!(context));
+            object.insert(
+                "maxInputTokens".to_string(),
+                json!(context.min(ADVERTISED_CONTEXT_WINDOW_TOKENS)),
+            );
         }
         if let Some(output) = output_limit(entry) {
             object.insert("maxOutputTokens".to_string(), json!(output));
@@ -738,6 +750,46 @@ mod tests {
         assert_eq!(
             catalog.routes["glm-5.3-flash-max"][0].model_name.as_deref(),
             Some("glm-5.3-flash__max")
+        );
+    }
+
+    #[test]
+    fn caps_advertised_context_window_to_prompt_byte_budget() {
+        let groups = vec![json!({
+            "function": "solo_agent",
+            "config_info_list": [{
+                "config_name": "glm-5.3-flash",
+                "display_config": { "display_name": "GLM-5.3-Flash" },
+                "context_window_tokens": { "dev": 200000, "max": 1000000 },
+                "model_detail_list": [
+                    { "model_name": "glm-5.3-flash__dev", "max_tokens": 16000 },
+                    { "model_name": "glm-5.3-flash__max", "max_tokens": 32000 }
+                ]
+            }]
+        })];
+        let catalog = parse(&groups);
+        let base = catalog
+            .models
+            .iter()
+            .find(|item| item["id"].as_str() == Some("glm-5.3-flash"))
+            .expect("基础模型");
+        assert_eq!(
+            base["maxInputTokens"],
+            json!(ADVERTISED_CONTEXT_WINDOW_TOKENS)
+        );
+        let max_id = format!("glm-5.3-flash{MAX_SUFFIX}");
+        let max_item = catalog
+            .models
+            .iter()
+            .find(|item| item["id"].as_str() == Some(max_id.as_str()))
+            .expect("Max 模型");
+        assert_eq!(
+            max_item["maxInputTokens"],
+            json!(ADVERTISED_CONTEXT_WINDOW_TOKENS)
+        );
+        assert_eq!(
+            catalog.routes.get(&max_id).expect("Max 路由")[0].max_window,
+            Some(1_000_000)
         );
     }
 }

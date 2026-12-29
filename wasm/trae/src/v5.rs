@@ -22,8 +22,9 @@ use super::{
 };
 
 const TEMPLATE_JSON: &str = include_str!("v5_template.json");
-/// 单次 v5 请求文本硬保护上限（8 MiB，远超 100 万 token 上下文所需字节，防止 3x 嵌套模板 + 加密撑爆 128 MiB WASM 线性内存）。
-const MAX_V5_PROMPT_BYTES: usize = 8 * 1024 * 1024;
+/// 上游网关实际拒绝约 500KB 以上的 prompt 文本（HTTP 403 / 4011 access_rejected [U002]），
+/// 预留余量后按 400 KiB 预算裁剪历史消息，避免长对话触发全账号 4011。
+const MAX_V5_PROMPT_BYTES: usize = media::PROMPT_BUDGET_BYTES;
 
 pub struct V5ContinuationContext {
     pub turn: Value,
@@ -253,8 +254,9 @@ fn read_v5(
     messages: &[Value],
     sees: bool,
     uploaded_images: &HashMap<String, String>,
+    max_bytes: usize,
 ) -> ReadV5 {
-    if let Some(flat) = media::flatten_messages(messages, sees) {
+    if let Some(flat) = media::flatten_messages_within(messages, sees, max_bytes) {
         if flat.has_unuploadable {
             return ReadV5 {
                 system: flat.system,
@@ -290,7 +292,7 @@ fn read_v5(
     }
     ReadV5 {
         system: String::new(),
-        prompt: plain_prompt(messages),
+        prompt: media::clamp_prompt_text(plain_prompt(messages), max_bytes),
         image_ids: Vec::new(),
         has_unuploadable: false,
     }
@@ -362,7 +364,18 @@ pub fn build_v5_request(
         .collect();
 
     let sees = route.supports_images != Some(false);
-    let fitted = read_v5(prepared.messages(), sees, uploaded_images);
+    let tool_rule = if offered.is_empty() {
+        String::new()
+    } else {
+        tool_rule_text(&offered)
+    };
+    let prompt_budget = MAX_V5_PROMPT_BYTES.saturating_sub(tool_rule.len());
+    let fitted = read_v5(
+        prepared.messages(),
+        sees,
+        uploaded_images,
+        prompt_budget,
+    );
     if fitted.has_unuploadable {
         return Ok(None);
     }
@@ -370,10 +383,10 @@ pub fn build_v5_request(
     if base_prompt.trim().is_empty() {
         return Ok(None);
     }
-    let prompt = if offered.is_empty() {
+    let prompt = if tool_rule.is_empty() {
         base_prompt
     } else {
-        format!("{base_prompt}{}", tool_rule_text(&offered))
+        format!("{base_prompt}{tool_rule}")
     };
     if prompt.len() > MAX_V5_PROMPT_BYTES {
         return Err(Error::http(
@@ -576,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn preserves_long_conversation_without_silent_middle_truncation() {
+    fn fits_long_conversation_within_upstream_prompt_budget() {
         let dense = r#"{"k":1234567890,"v":"abcdefghij"},"#.repeat(8_000);
         let mut messages = vec![json!({ "role": "user", "content": "marker-start" })];
         for i in 0..6 {
@@ -587,13 +600,11 @@ mod tests {
         }
         messages.push(json!({ "role": "user", "content": "marker-end" }));
 
-        let full = read_v5(&messages, true, &HashMap::new());
+        let full = read_v5(&messages, true, &HashMap::new(), MAX_V5_PROMPT_BYTES);
         let whole = full.whole();
-        assert!(whole.contains("marker-start"));
-        for i in 0..6 {
-            assert!(whole.contains(&format!("marker-mid-{i}")));
-        }
+        assert!(whole.len() <= MAX_V5_PROMPT_BYTES);
         assert!(whole.contains("marker-end"));
+        assert!(whole.contains("已省略较早的"));
     }
 
     #[test]
