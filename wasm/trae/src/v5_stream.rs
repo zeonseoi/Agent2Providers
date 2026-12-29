@@ -5,6 +5,7 @@
 //! - 自动完成 `ToolSearch` 工具发现轮次、`DeferExecuteTool` 解包与裸名工具拒绝提醒续问；
 //! - 纯推理无正文且无工具调用时同上下文续问（最多 3 次）；
 //! - 上游 987 输出窗口耗尽时按 `output_length_continuation` 续写同一轮回答（最多按策略继续 3 次）；
+//! - 上游因内容/工具调用循环（4000009/4000012）中断且无完整工具调用时，同上下文续问恢复（最多 2 次）；
 //! - 仅收到 `progress_notice` 且 90 秒无有效进展时主动报 `400 trae_v5_stall`；
 //! - 流结束前按本轮 `user_message_id` 回填真实提示词缓存命中数。
 
@@ -31,6 +32,7 @@ const MAX_ROUNDS: usize = 10;
 const MAX_THOUGHT_RETRIES: usize = 3;
 const MAX_TOOL_REJECT_RETRIES: usize = 2;
 const MAX_TEXT_SEARCH_ROUNDS: usize = 3;
+const MAX_CONTENT_LOOP_RETRIES: usize = 2;
 const DEFAULT_MAX_OUTPUT_LENGTH_CONTINUATIONS: usize = 3;
 const MAX_TOOL_SLOTS: usize = 512;
 const MAX_TOOL_BUFFER: usize = 4 * 1024 * 1024;
@@ -39,6 +41,8 @@ const TOOL_KEEPALIVE_INTERVAL_MS: i64 = 5_000;
 const STALL_TIMEOUT_MS: i64 = 90_000;
 
 const THINK_ON_PROMPT: &str = "Your previous reply ended after reasoning only, before you wrote any answer or made any tool call. Do not start your reasoning over: keep it short and write the answer or make the tool call directly now.";
+const CONTENT_LOOP_CONTINUE_PROMPT: &str = "The platform interrupted your previous reply because it detected repeated content or repeated tool calls. Continue the same answer from the exact point where it stopped. Do not repeat any text you already wrote, your previous reasoning, or any tool call you already made. If a tool call is still needed, make only the next required call through ToolSearch/DeferExecuteTool; otherwise finish the answer directly. Never output raw DSML or XML tool markup as plain text.";
+const CONTENT_LOOP_ANSWER_PROMPT: &str = "The platform interrupted your previous turn because it detected repeated content or repeated tool calls before you wrote any visible answer. Do not repeat your previous reasoning or the same tool call. Keep reasoning short and either make the next required tool call through ToolSearch/DeferExecuteTool or write the final answer directly now. Never output raw DSML or XML tool markup as plain text.";
 
 pub trait V5ChunkReader {
     fn next_chunk(&mut self) -> Result<Option<Vec<u8>>>;
@@ -102,6 +106,8 @@ struct RoundResult {
     rejected_tools: Vec<String>,
     text_calls: Vec<TextToolCall>,
     truncated_text_call: bool,
+    /// 上游因内容循环中断且本轮没有可抢救的完整工具调用，交由 `run` 决定续问恢复或报错。
+    loop_error: Option<Error>,
 }
 
 /// 解析上游 987「exceeded output window」错误：仅在允许续写且提供 partial_history_id 时返回该 id。
@@ -214,6 +220,7 @@ pub struct V5Runner<'a, S: StreamSink> {
     think_retries: usize,
     tool_reject_retries: usize,
     text_search_retries: usize,
+    loop_retries: usize,
     output_length_enabled: bool,
     max_output_length_continuations: usize,
     output_length_request_id: String,
@@ -251,6 +258,7 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
             think_retries: 0,
             tool_reject_retries: 0,
             text_search_retries: 0,
+            loop_retries: 0,
             output_length_enabled: true,
             max_output_length_continuations: DEFAULT_MAX_OUTPUT_LENGTH_CONTINUATIONS,
             output_length_request_id: String::new(),
@@ -419,10 +427,25 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
     {
         let mut reader = initial;
         for _round in 0..MAX_ROUNDS {
-            let round = match self.consume_round(&mut reader, opener) {
+            let mut round = match self.consume_round(&mut reader, opener) {
                 Ok(r) => r,
                 Err(err) => return Err(self.fail_and_close(err)),
             };
+            if let Some(error) = round.loop_error.take() {
+                if self.loop_retries < MAX_CONTENT_LOOP_RETRIES {
+                    let prompt = if self.said_text {
+                        CONTENT_LOOP_CONTINUE_PROMPT
+                    } else {
+                        CONTENT_LOOP_ANSWER_PROMPT
+                    };
+                    if let Some(next) = self.continue_with_user_text(opener, prompt)? {
+                        self.loop_retries += 1;
+                        reader = next;
+                        continue;
+                    }
+                }
+                return Err(self.fail_and_close(error));
+            }
             if round.finish == "content_filter" {
                 let err = errors::upstream(403, &json!({ "providerCode": "trae_content_blocked" }));
                 return Err(self.fail_and_close(err));
@@ -1020,10 +1043,10 @@ The requested tool definitions are provided above. Now invoke the required tool 
             status = "completed".to_string();
         }
 
-        let loop_error = content_loop_error.take();
+        let loop_error_value = content_loop_error.take();
         let mut finish = if let Some(finish) = finish {
             finish
-        } else if loop_error.is_some() {
+        } else if loop_error_value.is_some() {
             "tool_calls"
         } else {
             if !status.is_empty() && !status.eq_ignore_ascii_case("completed") {
@@ -1050,18 +1073,20 @@ The requested tool definitions are provided above. Now invoke the required tool 
         text_calls.extend(tail.calls);
         let has_tool_calls =
             tool_slots.values().any(|slot| !slot.name.is_empty()) || !text_calls.is_empty();
-        if loop_error.is_none() && !tail.text.is_empty() {
+        if loop_error_value.is_none() && !tail.text.is_empty() {
             if !tail.text.trim().is_empty() {
                 self.said_text = true;
             }
             self.emit_frame(json!({ "content": tail.text }), None, None)?;
         }
-        if let Some(error) = loop_error {
-            if !has_tool_calls {
-                return Err(error);
-            }
-            if finish != "tool_calls" {
-                finish = "tool_calls";
+        let mut loop_error = None;
+        if let Some(error) = loop_error_value {
+            if has_tool_calls {
+                if finish != "tool_calls" {
+                    finish = "tool_calls";
+                }
+            } else {
+                loop_error = Some(error);
             }
         }
 
@@ -1072,6 +1097,7 @@ The requested tool definitions are provided above. Now invoke the required tool 
             rejected_tools,
             text_calls,
             truncated_text_call,
+            loop_error,
         })
     }
 }
@@ -1850,6 +1876,133 @@ mod tests {
             .expect_err("没有完整工具调用时仍应返回上游循环错误");
         assert_eq!(err.upstream_code, Some(4000012));
         assert!(err.message.contains("4000012"), "unexpected error: {}", err.message);
+    }
+
+    #[test]
+    fn recovers_content_loop_error_by_continuing_same_context() {
+        let declared = HashSet::new();
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "DeepSeek-Flash",
+            "umid-loop-recover",
+            &declared,
+            &[],
+            &ctx,
+        )
+        .unwrap();
+        let first = concat!(
+            "event: context_config\ndata: {\"context_id\":\"ctx_loop\"}\n\n",
+            "event: history\ndata: {\"history\":{\"history_id\":\"h1\"}}\n\n",
+            "event: reasoning_delta\ndata: {\"delta\":\"思考中\"}\n\n",
+            "event: error\ndata: {\"code\":4000009,\"message\":\"loop detected\"}\n\n",
+        );
+        let second = concat!(
+            "event: output_text_delta\ndata: {\"delta\":\"恢复后的回答\"}\n\n",
+            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
+        );
+        let mut opener = MockOpener {
+            replies: VecDeque::from([MemReader::from_str(second)]),
+            seen: Vec::new(),
+        };
+        runner
+            .run(MemReader::from_str(first), &mut opener, |_, _, _| None)
+            .unwrap();
+
+        assert_eq!(opener.seen.len(), 1, "内容循环中断后应同上下文续问一次");
+        assert_eq!(opener.seen[0]["context_id"], json!("ctx_loop"));
+        assert_eq!(opener.seen[0]["history_id_list"], json!(["h1"]));
+        assert_eq!(
+            opener.seen[0]["input"]["user_message"]["messages"][0]["text_content"],
+            json!(CONTENT_LOOP_ANSWER_PROMPT)
+        );
+
+        let sink = runner.into_sink();
+        assert_eq!(sink.head_status, Some(200));
+        let content: String = sink
+            .events
+            .iter()
+            .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(content, "恢复后的回答");
+        assert_eq!(sink.events.last().unwrap()["choices"][0]["finish_reason"], json!("stop"));
+    }
+
+    #[test]
+    fn continues_after_visible_text_content_loop_error() {
+        let declared = HashSet::new();
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "DeepSeek-Flash",
+            "umid-loop-text",
+            &declared,
+            &[],
+            &ctx,
+        )
+        .unwrap();
+        let first = concat!(
+            "event: context_config\ndata: {\"context_id\":\"ctx_text\"}\n\n",
+            "event: output_text_delta\ndata: {\"delta\":\"已写内容\"}\n\n",
+            "event: error\ndata: {\"code\":4000012,\"message\":\"content loop detected\"}\n\n",
+        );
+        let second = concat!(
+            "event: output_text_delta\ndata: {\"delta\":\"继续完成\"}\n\n",
+            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
+        );
+        let mut opener = MockOpener {
+            replies: VecDeque::from([MemReader::from_str(second)]),
+            seen: Vec::new(),
+        };
+        runner
+            .run(MemReader::from_str(first), &mut opener, |_, _, _| None)
+            .unwrap();
+
+        assert_eq!(opener.seen.len(), 1);
+        assert_eq!(
+            opener.seen[0]["input"]["user_message"]["messages"][0]["text_content"],
+            json!(CONTENT_LOOP_CONTINUE_PROMPT)
+        );
+        let sink = runner.into_sink();
+        let content: String = sink
+            .events
+            .iter()
+            .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(content, "已写内容继续完成");
+        assert_eq!(sink.events.last().unwrap()["choices"][0]["finish_reason"], json!("stop"));
+    }
+
+    #[test]
+    fn stops_content_loop_recovery_after_limit() {
+        let declared = HashSet::new();
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "DeepSeek-Flash",
+            "umid-loop-limit",
+            &declared,
+            &[],
+            &ctx,
+        )
+        .unwrap();
+        let first = concat!(
+            "event: context_config\ndata: {\"context_id\":\"ctx_limit\"}\n\n",
+            "event: error\ndata: {\"code\":4000009,\"message\":\"loop detected\"}\n\n",
+        );
+        let repeated = "event: error\ndata: {\"code\":4000009,\"message\":\"loop detected\"}\n\n";
+        let mut opener = MockOpener {
+            replies: VecDeque::from([
+                MemReader::from_str(repeated),
+                MemReader::from_str(repeated),
+            ]),
+            seen: Vec::new(),
+        };
+        let err = runner
+            .run(MemReader::from_str(first), &mut opener, |_, _, _| None)
+            .expect_err("超过续问上限后应返回上游循环错误");
+        assert_eq!(err.upstream_code, Some(4000009));
+        assert_eq!(opener.seen.len(), MAX_CONTENT_LOOP_RETRIES);
     }
 
 }
