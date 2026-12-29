@@ -25,10 +25,10 @@ const TEMPLATE_JSON: &str = include_str!("v5_template.json");
 // 上游 context_config 给出 prompt_max_tokens=100000、v3_compaction_token_limit_ratio=0.9，
 // 单次 max_tokens=16000、output_length_recovery.max_continuations=3；prompt 与输出窗口合计约
 // 90k token 就会返回 compaction_required（本插件尚未实现 /api/agent/v5/compact 恢复）。
-// estimate_tokens 按字符偏保守（实测混合内容约为实际 token 的 1.5~1.7 倍），
-// 首轮输入（正文 + 工具 schema）按 60k 估算 token 控制，给多次 16k 输出续写预留空间，
-// 避免续写累计后越过 compaction 阈值。
-const INPUT_TOKEN_BUDGET: usize = 60_000;
+// 最坏情况下首轮输出 + 3 次续写共 4 段 × 16k = 64k，因此首轮实际 prompt 必须控制在
+// 约 26k token 以内；estimate_tokens 按字符偏保守（实测约为实际 token 的 1.5~1.7 倍），
+// 把正文 + 工具 schema 的总估算预算收紧到 42k，避免多次续写累计后越过压缩阈值。
+const INPUT_TOKEN_BUDGET: usize = 42_000;
 const OMITTED_NOTICE: &str = "[Earlier messages were omitted.]";
 const CUT_START_NOTICE: &str = "[The start of this message was omitted.]\n";
 
@@ -201,6 +201,49 @@ fn tail_within_budget(text: &str, token_budget: usize) -> &str {
     &text[start..]
 }
 
+fn truncate_message_tail(msg: &Value, token_budget: usize) -> Option<Value> {
+    if token_budget == 0 {
+        return None;
+    }
+    let mut out = msg.as_object()?.clone();
+    let text = extract_plain_text(msg.get("content"));
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let inner = token_budget.saturating_sub(estimate_tokens(CUT_START_NOTICE).saturating_add(12));
+    if inner == 0 {
+        return None;
+    }
+    let tail = tail_within_budget(trimmed, inner);
+    let content = match msg.get("content") {
+        Some(Value::Array(parts)) => {
+            let mut next = vec![json!({
+                "type": "text",
+                "text": format!("{CUT_START_NOTICE}{tail}"),
+            })];
+            for part in parts {
+                let keep = part.as_object().is_some_and(|obj| {
+                    !obj.contains_key("text")
+                        && obj
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .map_or(true, |kind| {
+                                !matches!(kind, "text" | "input_text" | "output_text")
+                            })
+                });
+                if keep {
+                    next.push(part.clone());
+                }
+            }
+            Value::Array(next)
+        }
+        _ => Value::String(format!("{CUT_START_NOTICE}{tail}")),
+    };
+    out.insert("content".to_string(), content);
+    Some(Value::Object(out))
+}
+
 fn plain_prompt(messages: &[Value]) -> String {
     let mut blocks = Vec::new();
     for msg in messages {
@@ -362,55 +405,80 @@ fn fit_v5(
     };
     let sys_cost: usize = sys.iter().map(|m| msg_cost(m)).sum();
     let costs: Vec<usize> = rest.iter().map(|m| msg_cost(m)).collect();
-    let mut left = budget.saturating_sub(sys_cost).saturating_sub(10);
+    let omitted_cost = estimate_tokens(OMITTED_NOTICE).saturating_add(16);
+    let mut left = budget
+        .saturating_sub(sys_cost)
+        .saturating_sub(10)
+        .saturating_sub(omitted_cost);
 
-    let mut keep_first = rest.len() > 1 && costs[0] <= left / 4;
-    if keep_first {
-        left = left.saturating_sub(costs[0]);
+    // 首条非系统消息通常是用户任务或上下文，必须保留；超出分配额度时只保留尾部，
+    // 避免像 Qoder 这类超长 user prompt 被整条裁掉后模型看不到原始需求而“降智”。
+    let mut first: Option<Value> = None;
+    if let (Some(first_msg), Some(first_cost)) = (rest.first(), costs.first()) {
+        let cap = if rest.len() == 1 { left } else { left / 2 };
+        if *first_cost <= cap {
+            left = left.saturating_sub(*first_cost);
+            first = Some((*first_msg).clone());
+        } else if let Some(truncated) = truncate_message_tail(first_msg, cap) {
+            let cost = msg_cost(&truncated);
+            if cost <= left {
+                left = left.saturating_sub(cost);
+                first = Some(truncated);
+            }
+        }
     }
+
+    let tail_start = usize::from(first.is_some());
     let mut from = rest.len();
-    while from > usize::from(keep_first) && costs[from - 1] <= left {
+    while from > tail_start && costs[from - 1] <= left {
         from -= 1;
         left = left.saturating_sub(costs[from]);
     }
-    if !rest.is_empty() && from == rest.len() {
-        from -= 1;
-    }
 
-    let build_slice = |keep_first: bool, from: usize| -> ReadV5 {
-        let mut combined = Vec::with_capacity(sys.len() + rest.len() + 1);
-        for m in &sys {
-            combined.push((*m).clone());
-        }
-        if from > usize::from(keep_first) {
-            combined.push(json!({ "role": "system", "content": OMITTED_NOTICE }));
-        }
-        if keep_first && !rest.is_empty() {
-            combined.push(rest[0].clone());
-        }
-        for m in &rest[from..] {
-            combined.push((*m).clone());
-        }
-        read_v5(&combined, sees, uploaded_images)
-    };
-
-    let mut out = build_slice(keep_first, from);
-    while estimate_tokens(&out.whole()) > budget && (keep_first || from + 1 < rest.len()) {
-        let mut over = estimate_tokens(&out.whole()).saturating_sub(budget);
-        if from + 1 >= rest.len() {
-            keep_first = false;
-        } else {
-            while over > 0 && from + 1 < rest.len() {
-                over = over.saturating_sub(costs[from]);
-                from += 1;
+    // 最新消息本身超过剩余空间时保留其尾部，优先保住当前问题和最新工具结果。
+    let mut tail_only: Option<Value> = None;
+    if from == rest.len() && tail_start < rest.len() {
+        if let Some(truncated) = truncate_message_tail(rest[rest.len() - 1], left) {
+            let cost = msg_cost(&truncated);
+            if cost <= left {
+                tail_only = Some(truncated);
             }
         }
-        out = build_slice(keep_first, from);
     }
 
+    let mut combined = Vec::with_capacity(sys.len() + rest.len() + 2);
+    for m in &sys {
+        combined.push((*m).clone());
+    }
+    if let Some(first_msg) = first {
+        if tail_only.is_some() || from > tail_start {
+            combined.push(json!({ "role": "system", "content": OMITTED_NOTICE }));
+        }
+        combined.push(first_msg);
+        if let Some(tail) = tail_only {
+            combined.push(tail);
+        } else {
+            for m in &rest[from..] {
+                combined.push((*m).clone());
+            }
+        }
+    } else {
+        if from > 0 || tail_only.is_some() && rest.len() > 1 {
+            combined.push(json!({ "role": "system", "content": OMITTED_NOTICE }));
+        }
+        if let Some(tail) = tail_only {
+            combined.push(tail);
+        } else {
+            for m in &rest[from..] {
+                combined.push((*m).clone());
+            }
+        }
+    }
+    let mut out = read_v5(&combined, sees, uploaded_images);
     if estimate_tokens(&out.whole()) <= budget {
         return out;
     }
+
     let sys_tokens = estimate_tokens(&out.system);
     if !out.system.is_empty() && sys_tokens <= budget / 2 {
         let tail = tail_within_budget(&out.prompt, budget.saturating_sub(sys_tokens).saturating_sub(20));
@@ -702,14 +770,14 @@ mod tests {
         assert!(fitted_token_budget(&[]) <= INPUT_TOKEN_BUDGET);
         assert!(budget < INPUT_TOKEN_BUDGET, "工具 schema 也必须计入总预算");
         assert!(
-            INPUT_TOKEN_BUDGET <= 60_000,
-            "首轮输入估算预算需为多次 16k 输出续写预留空间，避免续写累计触发 compaction_required"
+            INPUT_TOKEN_BUDGET <= 42_000,
+            "首轮输入估算预算需为最多 4 段 16k 输出续写预留约 64k，避免续写累计触发 compaction_required"
         );
     }
 
     #[test]
-    fn fits_dense_long_conversation_within_budget() {
-        let dense = r#"{"k":1234567890,"v":"abcdefghij"},"#.repeat(8_000);
+    fn keeps_dense_conversation_within_budget() {
+        let dense = r#"{"k":1234567890,"v":"abcdefghij"}"#.repeat(8_000);
         let mut messages = vec![json!({ "role": "user", "content": "the main task" })];
         for i in 0..6 {
             messages.push(json!({
@@ -724,6 +792,47 @@ mod tests {
         assert!(whole.contains("final question"));
         assert!(whole.contains(OMITTED_NOTICE));
         assert!(estimate_tokens(&whole) <= INPUT_TOKEN_BUDGET);
+    }
+
+    #[test]
+    fn keeps_opening_user_task_when_budget_forces_trimming() {
+        let reminder = "项目上下文与历史记录说明。".repeat(4_000);
+        let task = "web/marketings/service/SrvJrttAd.php 的 update 方法在无引导视频时误抛异常";
+        let user_text = format!("{reminder}\n{task}");
+        let messages = vec![
+            json!({ "role": "developer", "content": "You are QoderCN." }),
+            json!({ "role": "user", "content": user_text }),
+            json!({
+                "role": "assistant",
+                "content": "我先读取相关代码。",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "Read", "arguments": "{\"file_path\":\"SrvJrttAd.php\"}" }
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "name": "Read",
+                "content": "读取到了相关代码片段。"
+            }),
+        ];
+        let offered: Vec<OfferedTool> = (0..32)
+            .map(|i| OfferedTool {
+                name: format!("Tool{i}"),
+                description: "工具说明".repeat(500),
+                parameters: json!({ "type": "object", "properties": { "arg": { "type": "string" } } }),
+            })
+            .collect();
+
+        let fitted = fit_v5(&messages, true, &HashMap::new(), &offered);
+        let whole = fitted.whole();
+        assert!(
+            estimate_tokens(&whole) <= fitted_token_budget(&offered),
+            "裁剪后仍须落在输入预算内"
+        );
+        assert!(whole.contains(task), "预算收紧时不能把最初的用户任务整条丢掉");
     }
 
     #[test]

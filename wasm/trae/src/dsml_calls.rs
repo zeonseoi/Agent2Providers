@@ -13,6 +13,7 @@ use agent2api_wasm_sdk::Value;
 
 const MAX_TEXT_CALL_BUFFER: usize = 1024 * 1024;
 const MAX_PARTIAL_TAG: usize = 256;
+const TEXT_CALL_NAMES: [&str; 2] = ["ToolSearch", "DeferExecuteTool"];
 
 #[derive(Debug, Clone)]
 struct Tag {
@@ -276,6 +277,59 @@ fn partial_dsml_suffix(s: &str) -> usize {
     }
 }
 
+/// 查找行首（允许空白缩进）出现的纯文本工具调用，如 `ToolSearch({...})`。
+fn find_plain_call_start(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut line_start = 0usize;
+    loop {
+        let mut i = line_start;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        for name in TEXT_CALL_NAMES {
+            let name_bytes = name.as_bytes();
+            if bytes[i..].starts_with(name_bytes) {
+                let mut j = i + name_bytes.len();
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'(') {
+                    return Some(i);
+                }
+            }
+        }
+        match bytes[line_start..].iter().position(|b| *b == b'\n') {
+            Some(rel) => line_start += rel + 1,
+            None => return None,
+        }
+    }
+}
+
+/// 流式增量末尾可能是纯文本工具调用名（含后续空白）的前半段，需暂存等待下一个分片。
+fn partial_plain_call_suffix(s: &str) -> usize {
+    let line_start = s.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let bytes = s.as_bytes();
+    let mut i = line_start;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return 0;
+    }
+    let rest = &s[i..];
+    for name in TEXT_CALL_NAMES {
+        if rest.len() <= name.len() && name.starts_with(rest) {
+            return s.len() - i;
+        }
+        if let Some(after) = rest.strip_prefix(name) {
+            if after.chars().all(|c| c == ' ' || c == '\t') {
+                return s.len() - i;
+            }
+        }
+    }
+    0
+}
+
 /// 流式过滤 DSML 文本：普通正文及时透传，DSML 标记后的内容暂存到本轮结束。
 pub struct DsmlStreamFilter {
     enabled: bool,
@@ -312,12 +366,18 @@ impl DsmlStreamFilter {
 
         let mut source = std::mem::take(&mut self.pending);
         source.push_str(delta);
-        if let Some(start) = find_dsml_start(&source) {
+        let dsml_start = find_dsml_start(&source);
+        let plain_start = find_plain_call_start(&source);
+        let start = match (dsml_start, plain_start) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(start) = start {
             let visible = source[..start].to_string();
             self.held = Some(source[start..].to_string());
             return visible;
         }
-        let hold = partial_dsml_suffix(&source);
+        let hold = partial_dsml_suffix(&source).max(partial_plain_call_suffix(&source));
         let split = source.len() - hold;
         let visible = source[..split].to_string();
         self.pending = source[split..].to_string();
@@ -424,8 +484,13 @@ pub fn parse_dsml_calls(
                 let next_malformed_open = t.closing
                     && t.attr("name").is_some_and(|name| !name.trim().is_empty());
                 if t.closing && !next_malformed_open {
-                    if current.is_some() {
-                        return None;
+                    // 模型偶发漏写 </parameter> 直接闭合 invoke，先把未闭合参数按已收集值收尾。
+                    if let Some((pname, string_mode, value_start)) = current.take() {
+                        let value = parse_parameter_value(
+                            &text[value_start..p],
+                            string_mode.as_deref(),
+                        )?;
+                        args.insert(pname, value);
                     }
                     closed_at = Some(t.end);
                     break;
@@ -498,12 +563,129 @@ pub fn parse_dsml_calls(
                 pos = tag.end;
                 continue;
             }
+            if could_be_dsml_prefix(&text[pos..]) {
+                break;
+            }
         }
         let Some(c) = text[pos..].chars().next() else {
             break;
         };
         rest.push(c);
         pos += c.len_utf8();
+    }
+    Some((calls, rest.trim().to_string()))
+}
+
+fn find_json_object_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, byte) in bytes[start..].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if *byte == b'\\' {
+                escaped = true;
+            } else if *byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(start + offset + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 解析模型直接写成正文的 `ToolSearch({...})` / `DeferExecuteTool({...})` 文本调用。
+///
+/// 仅接受行首（可含空白缩进）且参数为合法 JSON 对象的调用；只要出现被允许的调用名却
+/// 参数畸形就整体返回 `None`，由调用方原样保留文本，避免静默吞掉正文。
+pub fn parse_text_calls(
+    text: &str,
+    allowed: impl Fn(&str) -> bool,
+) -> Option<(Vec<(String, Value)>, String)> {
+    let bytes = text.as_bytes();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut calls: Vec<(String, Value)> = Vec::new();
+    let mut line_start = 0usize;
+    while line_start < bytes.len() {
+        let mut i = line_start;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        for name in TEXT_CALL_NAMES {
+            if !text[i..].starts_with(name) {
+                continue;
+            }
+            let mut paren = i + name.len();
+            while paren < bytes.len() && matches!(bytes[paren], b' ' | b'\t') {
+                paren += 1;
+            }
+            if bytes.get(paren) != Some(&b'(') {
+                continue;
+            }
+            if !allowed(name) {
+                return None;
+            }
+            let mut arg_start = paren + 1;
+            while arg_start < bytes.len() && bytes[arg_start].is_ascii_whitespace() {
+                arg_start += 1;
+            }
+            let arg_end = find_json_object_end(text, arg_start)?;
+            let value: Value = serde_json::from_str(&text[arg_start..arg_end]).ok()?;
+            if !value.is_object() {
+                return None;
+            }
+            let mut end = arg_end;
+            while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                end += 1;
+            }
+            if bytes.get(end) != Some(&b')') {
+                return None;
+            }
+            end += 1;
+            if bytes.get(end) == Some(&b';') {
+                end += 1;
+            }
+            spans.push((i, end));
+            calls.push((name.to_string(), value));
+            break;
+        }
+        match bytes[line_start..].iter().position(|b| *b == b'\n') {
+            Some(rel) => line_start += rel + 1,
+            None => break,
+        }
+    }
+    if calls.is_empty() {
+        return None;
+    }
+
+    let mut rest = String::new();
+    let mut pos = 0usize;
+    let mut span_idx = 0usize;
+    while pos < text.len() {
+        if span_idx < spans.len() && pos == spans[span_idx].0 {
+            pos = spans[span_idx].1;
+            span_idx += 1;
+            continue;
+        }
+        let ch = text[pos..].chars().next()?;
+        rest.push(ch);
+        pos += ch.len_utf8();
     }
     Some((calls, rest.trim().to_string()))
 }
@@ -689,6 +871,63 @@ mod tests {
         let (calls, rest) = parse_dsml_calls(&held, |name| name == "DeferExecuteTool").expect("应还原工具调用");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].1, json!({ "toolName": "Bash", "params": { "command": "pwd" } }));
+        assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn parses_unclosed_parameter_before_invoke_close() {
+        let raw = concat!(
+            "<｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">\n",
+            "<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">Bash</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"params\" string=\"true\">{\"command\": \"git status --short\", \"risk\": false}</｜｜DSML｜｜ invoke>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "</｜｜DSML｜｜ calls>",
+        );
+        let mut filter = DsmlStreamFilter::new(true);
+        assert_eq!(filter.push(raw), "");
+        let held = filter.take_held().expect("应暂存 DSML 文本");
+        let (calls, rest) = parse_dsml_calls(&held, |name| name == "DeferExecuteTool")
+            .expect("缺少 </parameter> 的 invoke 应能被收尾");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "DeferExecuteTool");
+        assert_eq!(calls[0].1["toolName"], json!("Bash"));
+        assert_eq!(
+            calls[0].1["params"],
+            json!("{\"command\": \"git status --short\", \"risk\": false}")
+        );
+        assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn parses_plain_text_tool_calls_and_strips_them_from_content() {
+        let raw = concat!(
+            "我继续逐条比对。\n\n",
+            "ToolSearch({\"tool_names\":[\"Bash\",\"Read\"]})\n",
+            "DeferExecuteTool({\"toolName\":\"Read\",\"params\":{\"file_path\":\"a.rs\",\"offset\":330,\"limit\":200}})\n",
+            "DeferExecuteTool({\"toolName\":\"Bash\",\"params\":{\"command\":\"echo \\\"a } b\\\"\",\"risk\":false}});\n",
+        );
+        let (calls, rest) = parse_text_calls(raw, allow).expect("纯文本工具调用应解析成功");
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].0, "ToolSearch");
+        assert_eq!(calls[0].1, json!({ "tool_names": ["Bash", "Read"] }));
+        assert_eq!(calls[1].0, "DeferExecuteTool");
+        assert_eq!(calls[1].1["params"]["file_path"], json!("a.rs"));
+        assert_eq!(calls[2].1["params"]["command"], json!("echo \"a } b\""));
+        assert_eq!(rest, "我继续逐条比对。");
+        assert!(parse_text_calls("ToolSearch 是工具名，不是调用。", allow).is_none());
+        assert!(parse_text_calls("ToolSearch({bad json})", allow).is_none());
+        assert!(parse_text_calls("ToolSearch(\"Bash\")", allow).is_none());
+    }
+
+    #[test]
+    fn filter_holds_streamed_plain_text_tool_calls_across_chunks() {
+        let mut filter = DsmlStreamFilter::new(true);
+        assert_eq!(filter.push("原文\n\nTo"), "原文\n\n");
+        assert_eq!(filter.push("olSearch({\"tool_names\":[\"Bash\"]})"), "");
+        let held = filter.take_held().expect("应暂存纯文本工具调用");
+        let (calls, rest) = parse_text_calls(&held, allow).expect("应解析暂存的纯文本调用");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, json!({ "tool_names": ["Bash"] }));
         assert_eq!(rest, "");
     }
 }

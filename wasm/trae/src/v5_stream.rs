@@ -16,7 +16,7 @@ use super::{
     agent_v3_crypto,
     agent_v3_stream::StreamSink,
     agent_v3_tools::{declared_call, OfferedTool},
-    client, dsml_calls::{parse_dsml_calls, DsmlStreamFilter}, endpoints, errors,
+    client, dsml_calls::{parse_dsml_calls, parse_text_calls, DsmlStreamFilter}, endpoints, errors,
     stream::{apply_session_cache_backfill, zero_cache_read_tokens, SessionCacheUsage},
     util,
     v5::{self, V5ContinuationContext},
@@ -122,6 +122,22 @@ fn output_length_partial_id(parsed: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+fn is_content_loop_error(parsed: &Value) -> bool {
+    if matches!(
+        parsed.get("code").and_then(util::integer),
+        Some(4000012 | 4000009)
+    ) {
+        return true;
+    }
+    parsed
+        .get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|message| {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("content loop") || lower.contains("loop detected")
+        })
 }
 
 fn history_output_length_request_id(parsed: &Value) -> Option<String> {
@@ -616,6 +632,7 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
         let mut tool_bytes: usize = 0;
         let mut rejected_tools: Vec<String> = Vec::new();
         let mut output_length_retries = 0usize;
+        let mut content_loop_error: Option<Error> = None;
 
         loop {
             let mut decoder = V5SseDecoder::default();
@@ -684,6 +701,12 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                                 recover_partial = Some(partial);
                                 return Ok(true);
                             }
+                        }
+                        // 上游检测到模型重复内容（4000012/4000009）时会直接中断；
+                        // 若中断前已输出完整工具调用，交由流尾解析抢救为正常工具调用。
+                        if is_content_loop_error(&parsed) {
+                            content_loop_error = Some(errors::upstream(200, &parsed));
+                            return Ok(true);
                         }
                         return Err(errors::upstream(200, &parsed));
                     }
@@ -872,7 +895,12 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
             status = "completed".to_string();
         }
 
-        let Some(mut finish) = finish else {
+        let loop_error = content_loop_error.take();
+        let mut finish = if let Some(finish) = finish {
+            finish
+        } else if loop_error.is_some() {
+            "tool_calls"
+        } else {
             if !status.is_empty() && !status.eq_ignore_ascii_case("completed") {
                 let safe_status: String = status
                     .chars()
@@ -893,9 +921,12 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
         };
 
         let mut trailing = text_filter.flush_pending();
+        let mut has_tool_calls = !tool_slots.is_empty();
         if let Some(held) = text_filter.take_held() {
             let parsed = if tool_slots.is_empty() && matches!(finish, "stop" | "tool_calls") {
-                parse_dsml_calls(&held, |name| self.is_text_call_allowed(name))
+                parse_dsml_calls(&held, |name| self.is_text_call_allowed(name)).or_else(|| {
+                    parse_text_calls(&held, |name| self.is_text_call_allowed(name))
+                })
             } else {
                 None
             };
@@ -923,11 +954,17 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                         },
                     );
                 }
+                has_tool_calls = true;
                 if finish != "tool_calls" {
                     finish = "tool_calls";
                 }
-            } else {
+            } else if loop_error.is_none() {
                 trailing.push_str(&held);
+            }
+        }
+        if let Some(error) = loop_error {
+            if !has_tool_calls {
+                return Err(error);
             }
         }
         if !trailing.is_empty() {
@@ -1580,5 +1617,240 @@ mod tests {
         assert!(sink.events.iter().any(|event| {
             event["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == json!("bash")
         }));
+    }
+
+    #[test]
+    fn recovers_plain_text_tool_calls_from_output_text() {
+        let declared: HashSet<String> = ["Bash".to_string(), "Read".to_string()].into_iter().collect();
+        let offered = vec![
+            OfferedTool {
+                name: "Bash".into(),
+                description: "run cmd".into(),
+                parameters: json!({ "type": "object", "properties": { "command": { "type": "string" } } }),
+            },
+            OfferedTool {
+                name: "Read".into(),
+                description: "read file".into(),
+                parameters: json!({ "type": "object", "properties": { "file_path": { "type": "string" } } }),
+            },
+        ];
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "DeepSeek-Flash",
+            "umid-plain",
+            &declared,
+            &offered,
+            &ctx,
+        )
+        .unwrap();
+        let raw = concat!(
+            "我继续逐条比对样本中的畸形标签。\n\n",
+            "ToolSearch({\"tool_names\":[\"Bash\",\"Read\"]})\n",
+            "DeferExecuteTool({\"toolName\":\"Read\",\"params\":{\"file_path\":\"a.rs\",\"offset\":330,\"limit\":200}})\n",
+            "DeferExecuteTool({\"toolName\":\"Bash\",\"params\":{\"command\":\"grep -c x a.txt\",\"description\":\"count\",\"risk\":false}})\n",
+            "DeferExecuteTool({\"toolName\":\"Bash\",\"params\":{\"command\":\"sed -n '1,20p' a.txt\",\"risk\":false}})\n",
+        );
+        let body = format!(
+            "{}{}",
+            format!("event: output_text_delta\ndata: {}\n\n", json!({ "delta": raw })),
+            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
+        );
+        let mut opener = MockOpener { replies: VecDeque::new(), seen: Vec::new() };
+        runner.run(MemReader::from_str(&body), &mut opener, |_, _, _| None).unwrap();
+        assert!(opener.seen.is_empty(), "纯文本 DeferExecuteTool 可直接还原，无需再续轮");
+
+        let sink = runner.into_sink();
+        let content: String = sink
+            .events
+            .iter()
+            .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert!(content.contains("我继续逐条比对"));
+        assert!(!content.contains("ToolSearch("), "ToolSearch 文本调用不得泄漏为正文: {content}");
+        assert!(!content.contains("DeferExecuteTool("), "DeferExecuteTool 文本调用不得泄漏为正文: {content}");
+
+        let tool_event = sink
+            .events
+            .iter()
+            .find(|event| event["choices"][0]["delta"]["tool_calls"].is_array())
+            .expect("应下发客户端工具调用");
+        let calls = tool_event["choices"][0]["delta"]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0]["function"]["name"], json!("Read"));
+        assert_eq!(calls[1]["function"]["name"], json!("Bash"));
+        assert_eq!(calls[2]["function"]["name"], json!("Bash"));
+        let args = |idx: usize| -> Value {
+            serde_json::from_str(calls[idx]["function"]["arguments"].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(args(0), json!({ "file_path": "a.rs", "offset": 330, "limit": 200 }));
+        assert_eq!(args(1), json!({ "command": "grep -c x a.txt", "description": "count", "risk": false }));
+        assert_eq!(args(2), json!({ "command": "sed -n '1,20p' a.txt", "risk": false }));
+        assert_eq!(sink.events.last().unwrap()["choices"][0]["finish_reason"], json!("tool_calls"));
+    }
+
+    #[test]
+    fn recovers_dsml_missing_parameter_close_before_invoke_close() {
+        let declared: HashSet<String> = ["Bash".to_string()].into_iter().collect();
+        let offered = vec![OfferedTool {
+            name: "Bash".into(),
+            description: "run cmd".into(),
+            parameters: json!({ "type": "object", "properties": { "command": { "type": "string" } } }),
+        }];
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "DeepSeek-Flash",
+            "umid-unclosed",
+            &declared,
+            &offered,
+            &ctx,
+        )
+        .unwrap();
+        let raw = concat!(
+            "<｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">\n",
+            "<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">Bash</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"params\" string=\"true\">{\"command\": \"pwd\", \"risk\": false}</｜｜DSML｜｜ invoke>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "</｜｜DSML｜｜ calls>",
+        );
+        let body = format!(
+            "{}{}",
+            format!("event: output_text_delta\ndata: {}\n\n", json!({ "delta": raw })),
+            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
+        );
+        let mut opener = MockOpener { replies: VecDeque::new(), seen: Vec::new() };
+        runner.run(MemReader::from_str(&body), &mut opener, |_, _, _| None).unwrap();
+        let sink = runner.into_sink();
+        let content: String = sink
+            .events
+            .iter()
+            .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert!(!content.contains("DSML"), "畸形 DSML 不得泄漏为正文: {content}");
+        let tool_event = sink
+            .events
+            .iter()
+            .find(|event| event["choices"][0]["delta"]["tool_calls"].is_array())
+            .expect("缺 </parameter> 的 DSML 也应还原为工具调用");
+        let call = &tool_event["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(call["function"]["name"], json!("Bash"));
+        assert_eq!(
+            serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap(),
+            json!({ "command": "pwd", "risk": false })
+        );
+        assert_eq!(sink.events.last().unwrap()["choices"][0]["finish_reason"], json!("tool_calls"));
+    }
+
+    #[test]
+    fn recovers_complete_dsml_calls_before_content_loop_error() {
+        let declared: HashSet<String> = ["Grep".to_string()].into_iter().collect();
+        let offered = vec![OfferedTool {
+            name: "Grep".into(),
+            description: "search".into(),
+            parameters: json!({ "type": "object", "properties": { "pattern": { "type": "string" } } }),
+        }];
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "DeepSeek-Flash",
+            "umid-loop",
+            &declared,
+            &offered,
+            &ctx,
+        )
+        .unwrap();
+        let repeated_closes = "</｜｜DSML｜｜ invoke>\n".repeat(30);
+        let mut raw = format!(
+            "需要确认引导视频更新异常。\n\n\
+             <｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">\n\
+             <｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">Grep</｜｜DSML｜｜ parameter>\n\
+             <｜｜DSML｜｜ parameter name=\"params\" string=\"false\">{{\"pattern\": \"function formatGuideMaterialParam\", \"path\": \"E:/WWW/ad_admin\", \"output_mode\": \"content\", \"-n\": true}}</｜｜DSML｜｜ parameter>\n\
+             </｜｜DSML｜｜ invoke>\n\
+             <｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">\n\
+             <｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">Grep</｜｜DSML｜｜ parameter>\n\
+             <｜｜DSML｜｜ parameter name=\"params\" string=\"false\">{{\"pattern\": \"function insertDuplicateVal\", \"path\": \"E:/WWW/ad_admin\", \"output_mode\": \"content\", \"-n\": true}}</｜｜DSML｜｜ parameter>\n\
+             </｜｜DSML｜｜ invoke>\n\
+             {repeated_closes}"
+        );
+        raw.push_str("</");
+        let body = format!(
+            "{}{}{}{}",
+            format!("event: output_text_delta\ndata: {}\n\n", json!({ "delta": raw })),
+            "event: reasoning_done\ndata: {}\n\n",
+            "event: output_text_done\ndata: {}\n\n",
+            "event: error\ndata: {\"code\":4000012,\"message\":\"content loop detected\"}\n\n",
+        );
+        let mut opener = MockOpener { replies: VecDeque::new(), seen: Vec::new() };
+        runner.run(MemReader::from_str(&body), &mut opener, |_, _, _| None).unwrap();
+
+        let sink = runner.into_sink();
+        assert_eq!(sink.head_status, Some(200));
+        let content: String = sink
+            .events
+            .iter()
+            .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert!(content.contains("需要确认引导视频更新异常"));
+        assert!(!content.contains("DSML"), "循环尾部的畸形标签不得泄漏为正文: {content}");
+        assert!(!content.contains("</"), "不完整的 DSML 尾缀不得泄漏为正文: {content}");
+        let tool_event = sink
+            .events
+            .iter()
+            .find(|event| event["choices"][0]["delta"]["tool_calls"].is_array())
+            .expect("内容循环前的完整工具调用应被抢救下发");
+        let calls = tool_event["choices"][0]["delta"]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        for call in calls {
+            assert_eq!(call["function"]["name"], json!("Grep"));
+        }
+        let args = |idx: usize| -> Value {
+            serde_json::from_str(calls[idx]["function"]["arguments"].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(
+            args(0),
+            json!({
+                "pattern": "function formatGuideMaterialParam",
+                "path": "E:/WWW/ad_admin",
+                "output_mode": "content",
+                "-n": true
+            })
+        );
+        assert_eq!(
+            args(1),
+            json!({
+                "pattern": "function insertDuplicateVal",
+                "path": "E:/WWW/ad_admin",
+                "output_mode": "content",
+                "-n": true
+            })
+        );
+        assert_eq!(sink.events.last().unwrap()["choices"][0]["finish_reason"], json!("tool_calls"));
+    }
+
+    #[test]
+    fn keeps_content_loop_error_when_no_complete_tool_call_exists() {
+        let declared = HashSet::new();
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "DeepSeek-Flash",
+            "umid-loop-plain",
+            &declared,
+            &[],
+            &ctx,
+        )
+        .unwrap();
+        let body = concat!(
+            "event: output_text_delta\ndata: {\"delta\":\"只有正文\"}\n\n",
+            "event: output_text_done\ndata: {}\n\n",
+            "event: error\ndata: {\"code\":4000012,\"message\":\"content loop detected\"}\n\n",
+        );
+        let mut opener = MockOpener { replies: VecDeque::new(), seen: Vec::new() };
+        let err = runner
+            .run(MemReader::from_str(body), &mut opener, |_, _, _| None)
+            .expect_err("没有完整工具调用时仍应返回上游循环错误");
+        assert_eq!(err.upstream_code, Some(4000012));
+        assert!(err.message.contains("4000012"), "unexpected error: {}", err.message);
     }
 }
