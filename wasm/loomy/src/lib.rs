@@ -18,6 +18,7 @@ mod reasoning;
 mod sign;
 mod sms;
 mod sms_methods;
+mod verification;
 
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 
@@ -48,7 +49,7 @@ fn metadata() -> Value {
         },
         "login_methods": [{ "kind": "sms", "hint": "填写手机号，再输入 6 位短信验证码" }],
         "account_features": { "usage": true, "credit_detail": true, "identifier": ["uid"], "expiry": [] },
-        "checkin": { "description": "每天检查并领取 Loomy 每日签到积分，不在查询时自动领取",
+        "checkin": { "description": "每天检查并领取 Loomy 每日签到积分，支持安全验证领取，不在查询时自动领取",
             "daily": true, "modes": ["checkin"], "onboarding": true },
         "default_models": []
     });
@@ -110,6 +111,12 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         {
             sms::verify(&params)
         }
+        "admin.action" if params["action"] == "claim.verification.poll" => {
+            verification::poll(&params["payload"])
+        }
+        "admin.action" if params["action"] == "claim.verification.complete" => {
+            verification::complete(&params["payload"])
+        }
         "account.normalize" => account::normalize(&params),
         "account.view" => account::view(&params["secret"]),
         "account.identity" => Ok(json!(account::identity(&params["secret"]))),
@@ -122,7 +129,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "models.list" => models::list(&params),
         "models.refresh" => models::refresh(&params),
         "usage.query" => balance::query(),
-        "checkin.claim" => checkin::claim(),
+        "checkin.claim" => checkin::claim(params["manual"].as_bool().unwrap_or(false)),
         "claim" => onboarding::claim(params["claim"].as_str().unwrap_or("")),
         "claim.status" => onboarding::status(params["refresh"].as_bool().unwrap_or(false)),
         "conversation" => {

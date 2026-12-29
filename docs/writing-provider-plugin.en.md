@@ -213,6 +213,12 @@ Install locally via Agent2API → **Plugins** → **More actions** → **Install
 
 ## 8. Protocol Change Log
 
+### 2026-12 (after 3.7.7): `verification.claim.v1` Supports GeeTest v4 (`engine: "geetest4"`) Claim Verification
+
+- **What changed**: The claim verification config under `verification.claim.v1` now accepts `engine: "geetest4"` with `captchaId` (1–128 characters `[A-Za-z0-9_-]`; empty or invalid values fall back to the default `e413ccd653dcac337756536bc4d32413`). The host UI drives GeeTest v4 (`product: "bind"`) for both visible manual dragging and unattended silent solving, then returns the validated `param` as a JSON string `{"lot_number","captcha_output","pass_token","gen_time"}`: every field must be non-empty and ≤ 8192 characters, the whole `param` must be ≤ 16384 characters and must not contain `\r`, `\n`, `\0`, or control characters (numeric `gen_time` is converted to a string). Existing `engine: "aliyun"` and legacy configs without `engine` (`prefix` / `sceneId` / `region` / optional `protocol` V2/V3) are unchanged.
+- **Effective from**: The first Agent2API host release after 3.7.7 (paired with built-in Skill `1.0.16`); it reuses the existing `agent2api-wasm-sdk` `verification::lease` API with no new SDK calls.
+- **Compatibility & migration**: Existing Aliyun-config plugins remain 100% backward-compatible with no changes required. Plugins using `engine: "geetest4"` require a host version carrying this capability; older hosts without this capability cannot complete these claims and fall back to `captcha` on invalid config/timeout without falsely reporting success.
+
 ### `3.7.7` / Later Releases — Optional `min_app_version` / `minAppVersion` in `pack.json` & Release-Level Compatibility Metadata
 
 - **What changed**: Added optional `min_app_version` / `minAppVersion` (valid semver string) in `pack.json`. The admin backend, website `/api/plugins/catalog` fallback, and community feed (`community-plugins.json`) now expose release-level `abi`, `requires`, and `minAppVersion` (taking the semver max of the explicit declaration and feature-derived minimums) so clients can run pre-download compatibility checks and skip incompatible auto-updates. Release batch validation also verifies that declared values are valid semver. **Never add unsupported top-level fields to `wasm.json`** (older hosts reject them as an invalid WASM permission manifest).

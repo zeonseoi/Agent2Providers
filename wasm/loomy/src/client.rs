@@ -4,6 +4,12 @@ use agent2api_wasm_sdk::{http, json, Error, Result, Value};
 
 use super::{errors, sign, ACCOUNT_BASE, INTEGRATION_BASE, WORKSPACE_BASE};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewardVerification {
+    pub verification_id: String,
+    pub captcha_id: String,
+}
+
 #[derive(Debug)]
 pub enum WorkspaceError {
     Auth(Error),
@@ -15,6 +21,7 @@ pub enum WorkspaceError {
         status: u16,
         code: String,
         message: String,
+        verification: Option<RewardVerification>,
     },
 }
 
@@ -30,6 +37,7 @@ impl WorkspaceError {
                 status,
                 code,
                 message,
+                ..
             } => {
                 if !message.is_empty() {
                     message.clone()
@@ -124,21 +132,82 @@ pub fn workspace_headers(session: &str, has_body: bool) -> Value {
     headers
 }
 
+fn valid_verification_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 1024 && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn valid_captcha_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn verification_action(payload: &Value) -> bool {
+    [
+        payload,
+        &payload["details"],
+        &payload["error"],
+        &payload["error"]["details"],
+        &payload["data"],
+    ]
+    .iter()
+    .any(|source| {
+        source
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|action| action.eq_ignore_ascii_case("verify"))
+    })
+}
+
+fn verification_of(payload: &Value) -> Option<RewardVerification> {
+    [
+        payload,
+        &payload["details"],
+        &payload["error"],
+        &payload["error"]["details"],
+        &payload["data"],
+    ]
+    .iter()
+    .find_map(|source| {
+        if !source.is_object() {
+            return None;
+        }
+        let verification_id = ["verificationId", "verification_id"]
+            .iter()
+            .find_map(|key| source.get(*key).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|value| valid_verification_id(value))?;
+        let captcha_id = ["captchaId", "captcha_id"]
+            .iter()
+            .find_map(|key| source.get(*key).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|value| valid_captcha_id(value))
+            .unwrap_or_default()
+            .to_string();
+        Some(RewardVerification {
+            verification_id: verification_id.to_string(),
+            captcha_id,
+        })
+    })
+}
+
 pub fn parse_workspace_reply(
     status: u16,
     payload: &Value,
     operation: &str,
     session: &str,
 ) -> std::result::Result<Value, WorkspaceError> {
-    let code = errors::business_code(payload);
+    let raw_code = errors::business_code(payload);
     let raw_message = errors::redacted(&errors::message(payload), &[session]);
-    if status == 401 || errors::is_workspace_auth(&code) {
+    if status == 401 || errors::is_workspace_auth(&raw_code) {
         return Err(WorkspaceError::Auth(
             Error::http(401, "Loomy 登录态已失效，请重新登录")
                 .with_code("loomy_authentication"),
         ));
     }
-    if errors::is_disabled(&code) || raw_message.contains("账号已被停用") {
+    if errors::is_disabled(&raw_code) || raw_message.contains("账号已被停用") {
         let mut error = Error::http(
             403,
             if raw_message.is_empty() {
@@ -151,6 +220,16 @@ pub fn parse_workspace_reply(
         error.upstream_code = Some(100003);
         return Err(WorkspaceError::Disabled(error));
     }
+    let require_verification = raw_code.eq_ignore_ascii_case("FREE_REWARD_VERIFICATION_REQUIRED")
+        || verification_action(payload);
+    if require_verification {
+        return Err(WorkspaceError::Business {
+            status,
+            code: "FREE_REWARD_VERIFICATION_REQUIRED".to_string(),
+            message: raw_message,
+            verification: verification_of(payload),
+        });
+    }
     if (200..300).contains(&status) && payload["success"] == true {
         if let Some(data) = payload
             .pointer("/data/data")
@@ -160,7 +239,7 @@ pub fn parse_workspace_reply(
             return Ok(data.clone());
         }
     }
-    if status == 404 && code.is_empty() {
+    if status == 404 && raw_code.is_empty() {
         return Err(WorkspaceError::NotFound(Error::http(
             404,
             format!("{operation}接口不存在（HTTP 404）"),
@@ -168,8 +247,9 @@ pub fn parse_workspace_reply(
     }
     Err(WorkspaceError::Business {
         status,
-        code,
+        code: raw_code,
         message: raw_message,
+        verification: None,
     })
 }
 
@@ -181,12 +261,35 @@ pub fn workspace_request(
     body: Option<&Value>,
     operation: &str,
 ) -> std::result::Result<Value, WorkspaceError> {
+    workspace_request_with_verification(method, path, session, body, operation, None)
+}
+
+pub fn workspace_request_with_verification(
+    method: &str,
+    path: &str,
+    session: &str,
+    body: Option<&Value>,
+    operation: &str,
+    verification_id: Option<&str>,
+) -> std::result::Result<Value, WorkspaceError> {
     if session.is_empty() {
         return Err(WorkspaceError::Auth(
             Error::http(401, "Loomy 账号缺少 session").with_code("loomy_authentication"),
         ));
     }
-    let headers = workspace_headers(session, body.is_some());
+    let mut headers = workspace_headers(session, body.is_some());
+    if let Some(verification_id) = verification_id {
+        let verification_id = verification_id.trim();
+        if !valid_verification_id(verification_id) {
+            return Err(WorkspaceError::Business {
+                status: 428,
+                code: "FREE_REWARD_VERIFICATION_INVALID".to_string(),
+                message: "安全验证凭据无效".to_string(),
+                verification: None,
+            });
+        }
+        headers["X-Loomy-Reward-Verification"] = json!(verification_id);
+    }
     let response = http::open(method, &format!("{WORKSPACE_BASE}{path}"), headers, body).map_err(
         |mut error| {
             error.message = format!("{operation}网络请求失败");
@@ -265,6 +368,7 @@ mod tests {
                 status,
                 code,
                 message,
+                ..
             }) => {
                 assert_eq!(status, 403);
                 assert_eq!(code, "FREE_REWARD_VERIFICATION_REQUIRED");
@@ -291,5 +395,73 @@ mod tests {
         let post_headers = workspace_headers("sess-1", true);
         assert_eq!(post_headers["Content-Type"], "application/json");
         assert_eq!(post_headers["Origin"], WORKSPACE_BASE);
+    }
+
+    #[test]
+    fn captures_reward_verification_from_error_body_and_details() {
+        let payload = json!({
+            "success": false,
+            "code": "FREE_REWARD_VERIFICATION_REQUIRED",
+            "error": "需要完成安全验证",
+            "verificationId": "verify-123456",
+            "captchaId": "e413ccd653dcac337756536bc4d32413",
+            "expiresAt": 1_798_400_000_000i64
+        });
+        match parse_workspace_reply(403, &payload, "每日签到", "sec") {
+            Err(WorkspaceError::Business {
+                code, verification, ..
+            }) => {
+                assert_eq!(code, "FREE_REWARD_VERIFICATION_REQUIRED");
+                let verification = verification.expect("应提取安全验证参数");
+                assert_eq!(verification.verification_id, "verify-123456");
+                assert_eq!(verification.captcha_id, "e413ccd653dcac337756536bc4d32413");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let envelope = json!({
+            "success": false,
+            "message": "需要验证",
+            "details": {
+                "action": "verify",
+                "verification_id": "verify-abc",
+                "captcha_id": "e413ccd653dcac337756536bc4d32413"
+            }
+        });
+        match parse_workspace_reply(200, &envelope, "每日签到", "sec") {
+            Err(WorkspaceError::Business {
+                status,
+                code,
+                verification,
+                ..
+            }) => {
+                assert_eq!(status, 200);
+                assert_eq!(code, "FREE_REWARD_VERIFICATION_REQUIRED");
+                let verification = verification.expect("应提取 details 中的验证参数");
+                assert_eq!(verification.verification_id, "verify-abc");
+                assert_eq!(verification.captcha_id, "e413ccd653dcac337756536bc4d32413");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_verification_header_values() {
+        let result = workspace_request_with_verification(
+            "POST",
+            "/api/test",
+            "sec",
+            Some(&json!({})),
+            "测试",
+            Some("bad\r\nvalue"),
+        );
+        assert!(matches!(
+            result,
+            Err(WorkspaceError::Business {
+                status: 428,
+                code,
+                ..
+            }) if code == "FREE_REWARD_VERIFICATION_INVALID"
+        ));
     }
 }

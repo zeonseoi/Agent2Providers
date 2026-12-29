@@ -241,6 +241,12 @@ cargo build --release --target wasm32-unknown-unknown
 
 ## 8. 协议变更记录
 
+### 2026-12（3.7.7 之后）：`verification.claim.v1` 支持极验 V4（`engine: "geetest4"`）领取验证
+
+- **变更内容**：`verification.claim.v1` 的领取验证配置新增 `engine: "geetest4"` 引擎，插件在任务 `config` 中提供 `captchaId`（1～128 位 `[A-Za-z0-9_-]`，未传或非法时回退默认 `e413ccd653dcac337756536bc4d32413`）；宿主前端通过极验 V4 `product: "bind"` 滑块完成本次验证（支持可见人工拖动与无人值守静默求解），并把 `getValidate()` 结果序列化为 `param` 回传：JSON 字符串 `{"lot_number","captcha_output","pass_token","gen_time"}`，四个字段均须非空且不超过 8192 字符，整个 `param` 不超过 16384 字符且禁止 `\r`/`\n`/`\0` 与控制字符（`gen_time` 为数字时转为字符串）。既有 `engine: "aliyun"` 或省略 `engine` 的旧配置（`prefix` / `sceneId` / `region` / 可选 `protocol` V2/V3）行为保持不变。
+- **生效版本**：3.7.7 之后的首个宿主版本（配套内置 Skill `1.0.16`）；沿用现有 `agent2api-wasm-sdk` `verification::lease` 接口，无需新增 SDK 调用。
+- **兼容性与迁移**：既有使用阿里云配置的插件 100% 向后兼容，无需修改；插件若使用 `engine: "geetest4"`，需升级到包含本能力的宿主版本，未包含本能力的旧宿主无法完成该类验证（会被宿主按无效配置/超时退回 `captcha`，不会误报领取成功）。
+
 ### 2026-12（3.7.7 / 后续版本）：`pack.json` 支持可选 `min_app_version` / `minAppVersion` 与分发目录版本级兼容元数据
 
 - **变更内容**：`pack.json` 新增可选字段 `min_app_version` / `minAppVersion`（合法 semver 字符串），管理后台、官网 `/api/plugins/catalog` 及社区目录（`community-plugins.json`）同步在版本级输出 `abi`、`requires`、`minAppVersion`（同时根据特征自动推导最低主程序版本，与显式值取 semver 最大值），供客户端在下载前做兼容预检拦截与跳过自动更新；构建仓库发布校验脚本同步校验该字段为合法 semver。**严禁在 `wasm.json` 中新增未支持的顶层字段**（否则旧主程序会因严格校验报「Wasm 权限清单格式无效」）。
