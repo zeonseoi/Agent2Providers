@@ -18,10 +18,6 @@ use super::{agent_v3, client, credentials, endpoints, errors, util};
 pub const OLD_IMAGE_PLACEHOLDER: &str = "[历史图片（早前轮次已发过，本轮未重新附上）]";
 pub const UNSEEN_IMAGE_PLACEHOLDER: &str = "[an image, which this model can't see]";
 
-/// 上游对单次 prompt 文本的硬限制约 500KB（超过即返回 HTTP 403 / 4011 access_rejected [U002]），
-/// 预留 JSON 转义与模板余量后按 400 KiB 预算裁剪较早历史。
-pub const PROMPT_BUDGET_BYTES: usize = 400 * 1024;
-
 const CACHE_KEY: &str = "uploaded-images";
 const CACHE_TTL_MS: i64 = 60 * 60 * 1000;
 const CACHE_MAX_ENTRIES: usize = 32;
@@ -198,376 +194,6 @@ fn role_of(msg: &Value) -> String {
 /// - 历史更早轮次的图片保留 `[历史图片（早前轮次已发过，本轮未重新附上）]` 不再上传；
 /// - 若 `asked..end` 出现外链或无法解码的图片，置 `has_unuploadable = true`。
 pub fn flatten_messages(messages: &[Value], sees: bool) -> Option<FlattenedMediaChat> {
-    flatten_inner(messages, sees, TrimWindow::none())
-}
-
-/// 在预算内扁平化消息，避免触发上游约 500KB prompt 限制返回 403 / 4011 access_rejected [U002]：
-/// 1. 优先压缩或省略较早的工具输出，完整保留 system、全部 user、assistant 文本与最近工具结果；
-/// 2. 非工具内容本身已超预算时，退回保留最新 user 与最近尾部消息并省略中间历史；
-/// 3. 仍超限时按 UTF-8 边界截断过长文本兜底。
-pub fn flatten_messages_within(
-    messages: &[Value],
-    sees: bool,
-    max_bytes: usize,
-) -> Option<FlattenedMediaChat> {
-    let rendered = render_inner(messages, sees, TrimWindow::none())?;
-    if rendered_bytes(&rendered) <= max_bytes {
-        return to_flattened(rendered);
-    }
-    if let Some(fitted) = fit_tool_outputs(rendered, max_bytes) {
-        if flattened_bytes(&fitted) <= max_bytes {
-            return Some(fitted);
-        }
-    }
-    let prefix_end = messages
-        .iter()
-        .take_while(|msg| matches!(role_of(msg).as_str(), "system" | "developer"))
-        .count();
-    let last_user = messages
-        .iter()
-        .enumerate()
-        .skip(prefix_end)
-        .rev()
-        .find(|(_, msg)| msg.is_object() && role_of(msg) == "user")
-        .map(|(idx, _)| idx);
-    let Some(user_idx) = last_user else {
-        return Some(clamp_flattened(flatten_messages(messages, sees)?, max_bytes));
-    };
-    let mut user_start = user_idx;
-    while user_start > prefix_end && role_of(&messages[user_start - 1]) == "user" {
-        user_start -= 1;
-    }
-    let user_end = user_idx + 1;
-    let latest_window = TrimWindow {
-        prefix_end,
-        keep_user_start: user_start,
-        keep_user_end: user_end,
-        suffix_from: messages.len(),
-    };
-    let Some(latest_flat) = flatten_inner(messages, sees, latest_window) else {
-        return Some(clamp_flattened(flatten_messages(messages, sees)?, max_bytes));
-    };
-    if flattened_bytes(&latest_flat) > max_bytes {
-        return Some(clamp_flattened(latest_flat, max_bytes));
-    }
-    let mut best = latest_flat;
-    let mut left = (user_idx + 1).min(messages.len());
-    let mut right = messages.len();
-    while left < right {
-        let mid = left + (right - left) / 2;
-        let window = TrimWindow {
-            prefix_end,
-            keep_user_start: user_start,
-            keep_user_end: user_end,
-            suffix_from: mid,
-        };
-        let Some(candidate) = flatten_inner(messages, sees, window) else {
-            left = mid + 1;
-            continue;
-        };
-        if flattened_bytes(&candidate) <= max_bytes {
-            best = candidate;
-            right = mid;
-        } else {
-            left = mid + 1;
-        }
-    }
-    Some(best)
-}
-
-#[derive(Clone, Copy)]
-struct TrimWindow {
-    prefix_end: usize,
-    keep_user_start: usize,
-    keep_user_end: usize,
-    suffix_from: usize,
-}
-
-impl TrimWindow {
-    fn none() -> Self {
-        Self {
-            prefix_end: 0,
-            keep_user_start: 0,
-            keep_user_end: 0,
-            suffix_from: 0,
-        }
-    }
-
-    fn skips(&self, at: usize, role: &str) -> bool {
-        at >= self.prefix_end
-            && at < self.suffix_from
-            && !(at >= self.keep_user_start && at < self.keep_user_end)
-            && !matches!(role, "system" | "developer")
-    }
-}
-
-fn flattened_bytes(flat: &FlattenedMediaChat) -> usize {
-    let sep = usize::from(!flat.system.is_empty() && !flat.prompt.is_empty()) * 2;
-    flat.system
-        .len()
-        .saturating_add(flat.prompt.len())
-        .saturating_add(sep)
-}
-
-fn clamp_flattened(mut flat: FlattenedMediaChat, max_bytes: usize) -> FlattenedMediaChat {
-    if flattened_bytes(&flat) <= max_bytes {
-        return flat;
-    }
-    let sep = 2usize;
-    let sys_cap = if flat.prompt.is_empty() {
-        max_bytes
-    } else {
-        max_bytes.saturating_sub(sep).min(max_bytes / 3)
-    };
-    if flat.system.len() > sys_cap {
-        flat.system = cap_prefix_with_note(&flat.system, sys_cap, "\n…[系统提示词已截断]");
-    }
-    let mut prompt_cap = max_bytes.saturating_sub(flat.system.len());
-    if !flat.system.is_empty() {
-        prompt_cap = prompt_cap.saturating_sub(sep);
-    }
-    if flat.prompt.len() > prompt_cap {
-        flat.prompt = cap_suffix_with_note(&flat.prompt, prompt_cap, "[…已截断较早的过长内容…]\n");
-    }
-    flat
-}
-
-/// 供 v5 纯文本兜底路径使用：把超预算文本按字节裁剪到上限并保留最新内容。
-pub fn clamp_prompt_text(text: String, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    cap_suffix_with_note(&text, max_bytes, "[…已截断较早的过长内容…]\n")
-}
-
-fn cap_prefix_with_note(text: &str, max_bytes: usize, note: &str) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-    if max_bytes <= note.len() {
-        return take_utf8_prefix(text, max_bytes).to_string();
-    }
-    format!("{}{note}", take_utf8_prefix(text, max_bytes - note.len()))
-}
-
-fn cap_suffix_with_note(text: &str, max_bytes: usize, note: &str) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-    if max_bytes <= note.len() {
-        return take_utf8_suffix(text, max_bytes).to_string();
-    }
-    let mut out = String::with_capacity(max_bytes);
-    out.push_str(note);
-    out.push_str(take_utf8_suffix(text, max_bytes - note.len()));
-    out
-}
-
-fn take_utf8_prefix(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
-fn take_utf8_suffix(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut start = text.len() - max_bytes;
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
-    &text[start..]
-}
-
-struct RenderedChat {
-    system: Vec<String>,
-    blocks: Vec<RenderedBlock>,
-    images: Vec<InlineImage>,
-    has_unuploadable: bool,
-    omitted: usize,
-}
-
-struct RenderedBlock {
-    block: String,
-    tool: Option<ToolOutput>,
-}
-
-impl RenderedBlock {
-    fn plain(block: String) -> Self {
-        Self { block, tool: None }
-    }
-}
-
-struct ToolOutput {
-    prefix: String,
-    content: String,
-}
-
-const TOOL_OMITTED_NOTE: &str = "[较早的工具输出已省略以适配输入长度限制]";
-const TOOL_TRUNCATED_NOTE: &str = "\n[…工具输出过长，已保留首尾片段…]\n";
-
-fn omitted_notice(omitted: usize) -> String {
-    format!("[为适配上游输入长度限制，已省略较早的 {omitted} 条历史消息]")
-}
-
-fn joined_bytes(parts: &[String]) -> usize {
-    if parts.is_empty() {
-        0
-    } else {
-        parts.iter().map(String::len).sum::<usize>() + 2 * (parts.len() - 1)
-    }
-}
-
-fn rendered_bytes(rendered: &RenderedChat) -> usize {
-    let mut count = rendered.blocks.len();
-    let mut prompt_parts = rendered.blocks.iter().map(|b| b.block.len()).sum::<usize>();
-    if rendered.omitted > 0 {
-        prompt_parts += omitted_notice(rendered.omitted).len();
-        count += 1;
-    }
-    let prompt_len = if count == 0 {
-        0
-    } else {
-        prompt_parts + 2 * (count - 1)
-    };
-    let system_len = joined_bytes(&rendered.system);
-    let sep = usize::from(system_len > 0 && prompt_len > 0) * 2;
-    system_len.saturating_add(prompt_len).saturating_add(sep)
-}
-
-fn to_flattened(rendered: RenderedChat) -> Option<FlattenedMediaChat> {
-    let RenderedChat {
-        system,
-        blocks,
-        images,
-        has_unuploadable,
-        omitted,
-    } = rendered;
-    if blocks.is_empty() {
-        return None;
-    }
-    let mut parts: Vec<String> = Vec::with_capacity(blocks.len() + usize::from(omitted > 0));
-    if omitted > 0 {
-        parts.push(omitted_notice(omitted));
-    }
-    parts.extend(blocks.into_iter().map(|block| block.block));
-    Some(FlattenedMediaChat {
-        prompt: parts.join("\n\n"),
-        system: system.join("\n\n"),
-        images,
-        has_unuploadable,
-    })
-}
-
-fn fit_tool_outputs(rendered: RenderedChat, max_bytes: usize) -> Option<FlattenedMediaChat> {
-    let RenderedChat {
-        system,
-        blocks: source,
-        images,
-        has_unuploadable,
-        ..
-    } = rendered;
-    if !source.iter().any(|item| item.tool.is_some()) {
-        return None;
-    }
-    let system = system.join("\n\n");
-    let count = source.len();
-    let sep_bytes = usize::from(!system.is_empty() && count > 0) * 2;
-    let mut blocks: Vec<String> = Vec::with_capacity(count);
-    let mut restorable: Vec<(usize, usize)> = Vec::new();
-    for (idx, item) in source.iter().enumerate() {
-        let Some(tool) = &item.tool else {
-            blocks.push(item.block.clone());
-            continue;
-        };
-        let minimal = format!("{}{}", tool.prefix, TOOL_OMITTED_NOTE);
-        if item.block.len() > minimal.len() {
-            restorable.push((idx, item.block.len() - minimal.len()));
-            blocks.push(minimal);
-        } else {
-            blocks.push(item.block.clone());
-        }
-    }
-    let prompt_overhead = if count > 1 { 2 * (count - 1) } else { 0 };
-    let baseline = system
-        .len()
-        .saturating_add(sep_bytes)
-        .saturating_add(prompt_overhead)
-        .saturating_add(blocks.iter().map(String::len).sum::<usize>());
-    if baseline > max_bytes {
-        return None;
-    }
-    let mut remaining = max_bytes - baseline;
-    for &(idx, extra) in restorable.iter().rev() {
-        if remaining == 0 {
-            break;
-        }
-        let item = &source[idx];
-        if remaining >= extra {
-            blocks[idx] = item.block.clone();
-            remaining -= extra;
-            continue;
-        }
-        let tool = item.tool.as_ref()?;
-        let minimal_len = blocks[idx].len();
-        let fitted = fit_tool_block(tool, minimal_len.saturating_add(remaining));
-        blocks[idx] = fitted;
-        break;
-    }
-    let flat = FlattenedMediaChat {
-        prompt: blocks.join("\n\n"),
-        system,
-        images,
-        has_unuploadable,
-    };
-    (flattened_bytes(&flat) <= max_bytes).then_some(flat)
-}
-
-fn fit_tool_block(tool: &ToolOutput, cap: usize) -> String {
-    let full = format!("{}{}", tool.prefix, tool.content);
-    if full.len() <= cap {
-        return full;
-    }
-    let minimal = format!("{}{}", tool.prefix, TOOL_OMITTED_NOTE);
-    if cap <= minimal.len() {
-        return minimal;
-    }
-    let overhead = tool.prefix.len() + TOOL_TRUNCATED_NOTE.len();
-    if cap <= overhead {
-        return minimal;
-    }
-    let content_budget = cap - overhead;
-    let head_budget = content_budget / 2;
-    let tail_budget = content_budget - head_budget;
-    let head = take_utf8_prefix(&tool.content, head_budget);
-    let tail = take_utf8_suffix(&tool.content, tail_budget);
-    let out = format!("{}{}{}{}", tool.prefix, head, TOOL_TRUNCATED_NOTE, tail);
-    if out.len() <= cap && out.len() > minimal.len() {
-        out
-    } else {
-        minimal
-    }
-}
-
-fn flatten_inner(
-    messages: &[Value],
-    sees: bool,
-    window: TrimWindow,
-) -> Option<FlattenedMediaChat> {
-    to_flattened(render_inner(messages, sees, window)?)
-}
-
-fn render_inner(
-    messages: &[Value],
-    sees: bool,
-    window: TrimWindow,
-) -> Option<RenderedChat> {
     let mut end = messages.len();
     while end > 0 && role_of(&messages[end - 1]) == "assistant" {
         end -= 1;
@@ -608,17 +234,11 @@ fn render_inner(
 
     let mut images: Vec<InlineImage> = Vec::new();
     let mut has_unuploadable = false;
-    let mut blocks: Vec<RenderedBlock> = Vec::new();
+    let mut blocks: Vec<String> = Vec::new();
     let mut system: Vec<String> = Vec::new();
-    let mut omitted = 0usize;
 
     for (at, msg) in messages.iter().enumerate() {
         if !msg.is_object() {
-            continue;
-        }
-        let role = role_of(msg);
-        if window.skips(at, &role) {
-            omitted += 1;
             continue;
         }
         let active = at >= asked || (at >= user_from && at < user_end);
@@ -630,14 +250,14 @@ fn render_inner(
             &mut images,
             &mut has_unuploadable,
         );
-        match role.as_str() {
+        match role_of(msg).as_str() {
             "system" | "developer" => {
                 if !text.is_empty() {
                     system.push(text);
                 }
             }
             "user" => {
-                blocks.push(RenderedBlock::plain(format!("User: {text}")));
+                blocks.push(format!("User: {text}"));
             }
             "assistant" => {
                 let mut out = if text.is_empty() {
@@ -670,7 +290,7 @@ fn render_inner(
                         "\n[Assistant called tool {name} (call_id={id}) with arguments: {args}]"
                     ));
                 }
-                blocks.push(RenderedBlock::plain(out));
+                blocks.push(out);
             }
             "tool" | "function" => {
                 let id = msg
@@ -690,15 +310,10 @@ fn render_inner(
                 } else {
                     format!(", name={name}")
                 };
-                let prefix = format!("Tool result (call_id={id}{name_part}):\n");
-                let block = format!("{prefix}{text}");
-                blocks.push(RenderedBlock {
-                    block,
-                    tool: Some(ToolOutput { prefix, content: text }),
-                });
+                blocks.push(format!("Tool result (call_id={id}{name_part}):\n{text}"));
             }
             other => {
-                blocks.push(RenderedBlock::plain(format!("{other}: {text}")));
+                blocks.push(format!("{other}: {text}"));
             }
         }
     }
@@ -706,12 +321,11 @@ fn render_inner(
     if blocks.is_empty() {
         return None;
     }
-    Some(RenderedChat {
-        system,
-        blocks,
+    Some(FlattenedMediaChat {
+        prompt: blocks.join("\n\n"),
+        system: system.join("\n\n"),
         images,
         has_unuploadable,
-        omitted,
     })
 }
 
@@ -1108,139 +722,6 @@ mod tests {
         let link_flat = flatten_messages(&with_link, true).expect("flatten link");
         assert!(link_flat.has_unuploadable);
         assert!(link_flat.images.is_empty());
-    }
-
-    #[test]
-    fn trims_oldest_history_to_stay_within_prompt_budget() {
-        let mut messages = vec![json!({ "role": "system", "content": "keep-system" })];
-        for i in 0..40 {
-            messages.push(json!({
-                "role": "user",
-                "content": format!("{} old-turn-{i}", "x".repeat(300))
-            }));
-            messages.push(json!({ "role": "assistant", "content": "y".repeat(300) }));
-        }
-        messages.push(json!({ "role": "user", "content": "latest question marker" }));
-        let budget = 2048usize;
-        let full = flatten_messages(&messages, false).expect("flatten full");
-        assert!(flattened_bytes(&full) > budget);
-        let fitted = flatten_messages_within(&messages, false, budget).expect("flatten fitted");
-        assert_eq!(fitted.system, "keep-system");
-        assert!(fitted.prompt.contains("latest question marker"));
-        assert!(fitted.prompt.contains("已省略较早的"));
-        assert!(flattened_bytes(&fitted) <= budget);
-    }
-
-    #[test]
-    fn keeps_user_instruction_and_latest_tools_when_trailing_history_is_trimmed() {
-        let mut messages = vec![
-            json!({ "role": "system", "content": "sys" }),
-            json!({ "role": "user", "content": "task instruction marker" }),
-        ];
-        for i in 0..30 {
-            messages.push(json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{
-                    "id": format!("c{i}"),
-                    "type": "function",
-                    "function": { "name": "run", "arguments": "{}" }
-                }]
-            }));
-            messages.push(json!({
-                "role": "tool",
-                "tool_call_id": format!("c{i}"),
-                "content": format!("{} tool-output-{i}", "z".repeat(400))
-            }));
-        }
-        let budget = 4096usize;
-        let fitted = flatten_messages_within(&messages, false, budget).expect("fitted");
-        assert!(flattened_bytes(&fitted) <= budget);
-        assert!(fitted.prompt.contains("task instruction marker"));
-        assert!(fitted.prompt.contains("tool-output-29"));
-        assert!(fitted.prompt.contains("已省略较早的"));
-    }
-
-    #[test]
-    fn truncates_oversized_latest_message_on_utf8_boundary() {
-        let messages = vec![
-            json!({ "role": "system", "content": "sys" }),
-            json!({ "role": "user", "content": "中".repeat(2000) }),
-        ];
-        let budget = 1024usize;
-        let fitted = flatten_messages_within(&messages, false, budget).expect("flatten clamped");
-        assert!(flattened_bytes(&fitted) <= budget);
-        assert!(fitted.prompt.contains("截断"));
-        assert!(fitted.prompt.len() <= budget);
-    }
-
-    #[test]
-    fn compresses_old_tool_outputs_before_dropping_user_or_assistant_history() {
-        let messages = vec![
-            json!({ "role": "system", "content": "sys" }),
-            json!({ "role": "user", "content": "earlier requirement marker" }),
-            json!({ "role": "assistant", "content": "earlier plan marker" }),
-            json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{ "id": "old", "function": { "name": "read", "arguments": "{}" } }]
-            }),
-            json!({
-                "role": "tool",
-                "tool_call_id": "old",
-                "content": format!("old-start {} old-middle-marker {}", "o".repeat(10_000), "p".repeat(10_000))
-            }),
-            json!({ "role": "user", "content": "followup requirement marker" }),
-            json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{ "id": "new", "function": { "name": "read", "arguments": "{}" } }]
-            }),
-            json!({ "role": "tool", "tool_call_id": "new", "content": "latest tool output marker" }),
-        ];
-        let budget = 4096usize;
-        let full = flatten_messages(&messages, false).expect("flatten full");
-        assert!(flattened_bytes(&full) > budget);
-        let fitted = flatten_messages_within(&messages, false, budget).expect("flatten fitted");
-        assert!(flattened_bytes(&fitted) <= budget);
-        assert_eq!(fitted.system, "sys");
-        assert!(fitted.prompt.contains("earlier requirement marker"));
-        assert!(fitted.prompt.contains("earlier plan marker"));
-        assert!(fitted.prompt.contains("followup requirement marker"));
-        assert!(fitted.prompt.contains("latest tool output marker"));
-        assert!(fitted.prompt.contains("已保留首尾片段"));
-        assert!(!fitted.prompt.contains("old-middle-marker"));
-        assert!(!fitted.prompt.contains("已省略较早的"), "不应整条丢弃历史消息");
-    }
-
-    #[test]
-    fn omits_old_tool_outputs_when_excerpts_do_not_fit() {
-        let mut messages = vec![
-            json!({ "role": "system", "content": "sys" }),
-            json!({ "role": "user", "content": "task requirement marker" }),
-        ];
-        for i in 0..4 {
-            messages.push(json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{
-                    "id": format!("c{i}"),
-                    "function": { "name": "run", "arguments": "{}" }
-                }]
-            }));
-            messages.push(json!({
-                "role": "tool",
-                "tool_call_id": format!("c{i}"),
-                "content": format!("old-output-{i} {}", "q".repeat(5000))
-            }));
-        }
-        let budget = 2048usize;
-        let fitted = flatten_messages_within(&messages, false, budget).expect("flatten fitted");
-        assert!(flattened_bytes(&fitted) <= budget);
-        assert!(fitted.prompt.contains("task requirement marker"));
-        assert!(fitted.prompt.contains("old-output-3"));
-        assert!(fitted.prompt.contains("较早的工具输出已省略"));
-        assert!(!fitted.prompt.contains("已省略较早的"), "不应整条丢弃历史消息");
     }
 
     #[test]

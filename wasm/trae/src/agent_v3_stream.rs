@@ -138,8 +138,6 @@ struct RawSseDecoder {
     event: String,
     data: String,
     skip_lf: bool,
-    skip_event: bool,
-    skipped_line: bool,
     bytes: usize,
 }
 
@@ -155,12 +153,9 @@ impl RawSseDecoder {
                     std::mem::take(&mut self.data),
                 ));
             }
-            self.skip_event = false;
-            self.skipped_line = false;
             self.bytes = 0;
         } else if let Some(ev) = line.strip_prefix("event:") {
             self.event = ev.trim().to_string();
-            self.skip_event = event_name(&self.event) == "history";
         } else if let Some(d) = line.strip_prefix("data:") {
             if !self.data.is_empty() {
                 self.data.push('\n');
@@ -179,23 +174,6 @@ impl RawSseDecoder {
                     continue;
                 }
             }
-            if self.skip_event {
-                // history 事件会回放整段对话，长上下文时可超过单事件上限；内容不参与输出，直接丢弃数据行。
-                if matches!(byte, b'\r' | b'\n') {
-                    if !self.skipped_line {
-                        self.line.clear();
-                        self.event.clear();
-                        self.data.clear();
-                        self.skip_event = false;
-                        self.bytes = 0;
-                    }
-                    self.skipped_line = false;
-                    self.skip_lf = byte == b'\r';
-                } else {
-                    self.skipped_line = true;
-                }
-                continue;
-            }
             self.bytes = self.bytes.saturating_add(1);
             if self.bytes > MAX_EVENT_BYTES {
                 return Err(Error::http(502, "Trae Agent v3 单个流式事件超过大小限制"));
@@ -212,15 +190,6 @@ impl RawSseDecoder {
 
     fn finish(&mut self) -> Result<Vec<(String, String)>> {
         let mut frames = Vec::new();
-        if self.skip_event {
-            self.line.clear();
-            self.event.clear();
-            self.data.clear();
-            self.skip_event = false;
-            self.skipped_line = false;
-            self.bytes = 0;
-            return Ok(frames);
-        }
         if !self.line.is_empty() {
             self.end_line(&mut frames)?;
         }
@@ -718,7 +687,7 @@ impl<'a, S: StreamSink> V3Stream<'a, S> {
             } else {
                 "Trae Agent 任务结束前没有返回有效回答"
             };
-            let err = Error::http(502, msg).with_code("trae_empty_response");
+            let err = Error::http(502, msg);
             self.fail(err.clone())?;
             if self.started {
                 let _ = self.sink.bytes(b"data: [DONE]\n\n");
@@ -889,26 +858,7 @@ mod tests {
             .unwrap();
         let err = empty.finish(|_, _, _| None).expect_err("空输出必须报错");
         assert_eq!(err.status, Some(502));
-        assert_eq!(err.code.as_deref(), Some("trae_empty_response"));
         assert!(!empty.started);
-    }
-
-    #[test]
-    fn skips_oversized_history_event_without_breaking_stream() {
-        let big = "历".repeat(1_000_000);
-        let input = format!(
-            concat!(
-                "event: history\ndata: {{\"history_data\":\"{}\"}}\n\n",
-                "event: thought\ndata: {{\"thought\":\"最终回答\"}}\n\n",
-                "event: turn_completion\ndata: {{\"task_completion\":true}}\n\n",
-            ),
-            big
-        );
-        let mut decoder = RawSseDecoder::default();
-        let frames = decoder.push(input.as_bytes()).expect("超大 history 事件应被跳过");
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0].0, "thought");
-        assert_eq!(frames[1].0, "turn_completion");
     }
 
     #[test]

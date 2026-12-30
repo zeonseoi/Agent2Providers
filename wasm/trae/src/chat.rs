@@ -1,6 +1,7 @@
 //! Trae CN 对话转发主入口与三级通道编排：
 //! 1. 首选官方加密 Agent v5 通道（支持本轮内联图片上传与工具桥接）；
-//! 2. 首帧前不可用时按需平滑回退至加密 Agent v3 与旧通道 `llm_utils_chat`；
+//! 2. 仅当请求无法由 v5 承载（如外链图片）或上游返回 v5 端点不存在（HTTP 404）时才回退旧通道；
+//!    其余 v5 首帧前失败直接返回真实报错，避免误撞已封严老通道/v3 掩盖根因；
 //! 3. 首帧发出后绝不重放；旧形态或缺失设备标识的账号自动在出站请求头派生稳定 15 位 + 64 位设备形态。
 
 use std::collections::HashMap;
@@ -12,8 +13,8 @@ use super::{
     account,
     chat_channels::{
         clear_v3_preferred, fetch_session_usage_on, is_v3_preferred, load_shape_mode,
-        prepare_uploaded_images, save_shape_mode, try_agent_v3, try_agent_v5, ChannelAttempt,
-        DeviceShapeMode,
+        prepare_uploaded_images, resolve_v5_attempt, save_shape_mode, try_agent_v3, try_agent_v5,
+        ChannelAttempt, DeviceShapeMode, V5Next,
     },
     client, credentials, device, endpoints, errors,
     events::Decoder,
@@ -35,48 +36,10 @@ impl std::io::Write for HashWriter<'_> {
     }
 }
 
-/// 无工具、无 assistant 历史且输出上限很小的一次性辅助请求（标题/摘要/输入建议）常与主对话共用网关会话标识；
-/// 继续复用上游 conversation_id 会让服务端 history 互相污染并并发干扰，故每次独立会话。
-fn is_auxiliary_request(body: &Value) -> bool {
-    if body
-        .get("tools")
-        .and_then(Value::as_array)
-        .is_some_and(|tools| !tools.is_empty())
-    {
-        return false;
-    }
-    let max_tokens = ["max_completion_tokens", "max_tokens"]
-        .into_iter()
-        .filter_map(|key| body.get(key).and_then(Value::as_i64))
-        .find(|tokens| *tokens > 0)
-        .unwrap_or(0);
-    if !(1..=512).contains(&max_tokens) {
-        return false;
-    }
-    !body
-        .get("messages")
-        .and_then(Value::as_array)
-        .is_some_and(|messages| {
-            messages.iter().any(|message| {
-                let role = message.get("role").and_then(Value::as_str).unwrap_or("");
-                matches!(role, "assistant" | "tool" | "function")
-                    || message
-                        .get("tool_calls")
-                        .and_then(Value::as_array)
-                        .is_some_and(|calls| !calls.is_empty())
-                    || message.get("function_call").is_some_and(Value::is_object)
-            })
-        })
-}
-
 fn session(params: &Value, record: &Value) -> Result<String> {
     let raw = params["session"].as_str().unwrap_or("").trim();
     if raw.len() > 4096 {
         return Err(Error::http(400, "Trae 会话标识过长"));
-    }
-    if is_auxiliary_request(&params["body"]) {
-        // 一次性辅助请求不得与主对话共用上游会话，否则 history 互相污染。
-        return util::uuid();
     }
     let first = params["body"]["messages"]
         .as_array()
@@ -214,10 +177,11 @@ pub fn forward(mut params: Value) -> Result<()> {
     let uploaded_images =
         prepare_uploaded_images(&prepared, &mut record, &mut renewed, &mut image_upload_cache)?;
 
-    // 1. 首选官方加密 v5 通道（支持纯文本、工具调用与已上传内联图片）。
+    // 1. 首选官方加密 v5 通道（支持纯文本、工具调用与已上传内联图片）；
+    //    仅在请求无法承载（如外链图片）或上游明确返回端点不存在（HTTP 404）时才回退旧通道。
     let mut v5_pre_error: Option<(Error, bool)> = None;
     if let Some(ref img_map) = uploaded_images {
-        match try_agent_v5(
+        let attempt = try_agent_v5(
             &mut record,
             &mut renewed,
             &model,
@@ -225,22 +189,11 @@ pub fn forward(mut params: Value) -> Result<()> {
             &routes,
             &prepared,
             img_map,
-        )? {
-            ChannelAttempt::Handled(result) => return result,
-            ChannelAttempt::Skipped => {}
-            ChannelAttempt::PreStreamError {
-                error,
-                request_level,
-            } => {
-                if request_level
-                    || matches!(
-                        error.code.as_deref(),
-                        Some("aborted" | "trae_session_expired" | "trae_plan_limit")
-                    )
-                {
-                    return Err(error);
-                }
-                v5_pre_error = Some((error, request_level));
+        )?;
+        match resolve_v5_attempt(attempt) {
+            V5Next::Return(result) => return result,
+            V5Next::Fallback(err) => {
+                v5_pre_error = err.map(|error| (error, false));
             }
         }
     }
@@ -266,6 +219,12 @@ pub fn forward(mut params: Value) -> Result<()> {
             )? {
                 ChannelAttempt::Handled(result) => return result,
                 ChannelAttempt::Skipped => {}
+                ChannelAttempt::EndpointNotFound(error) => {
+                    if let Ok(latest) = credentials::parse(&record["secret"]) {
+                        clear_v3_preferred(&latest);
+                    }
+                    v3_pre_error = Some((error, false));
+                }
                 ChannelAttempt::PreStreamError {
                     error,
                     request_level,
@@ -333,7 +292,7 @@ pub fn forward(mut params: Value) -> Result<()> {
             let mut output = Output::with_tools(&shown, declared_tools.clone())?;
             let result = if !(200..300).contains(&status) || json_response {
                 match client::read(response) {
-                    Ok(reply) => Err(errors::upstream(status, &reply.body)),
+                    Ok(reply) => Err(errors::upstream_on("legacy", status, &reply.body)),
                     Err(error) => Err(error),
                 }
             } else {
@@ -419,7 +378,7 @@ pub fn forward(mut params: Value) -> Result<()> {
                 true,
             )? {
                 ChannelAttempt::Handled(result) => return result,
-                ChannelAttempt::Skipped => {}
+                ChannelAttempt::Skipped | ChannelAttempt::EndpointNotFound(_) => {}
                 ChannelAttempt::PreStreamError {
                     error,
                     request_level,
@@ -447,56 +406,4 @@ pub fn forward(mut params: Value) -> Result<()> {
     }
 
     Err(last)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use agent2api_wasm_sdk::json;
-
-    #[test]
-    fn auxiliary_requests_are_isolated_from_main_conversations() {
-        let summarizer = json!({
-            "max_completion_tokens": 64,
-            "messages": [
-                {"role": "developer", "content": "You are an expert conversation summarizer."},
-                {"role": "user", "content": "帮我看看这个报错"}
-            ]
-        });
-        assert!(is_auxiliary_request(&summarizer), "标题/摘要辅助请求应走独立会话");
-
-        let main_chat = json!({
-            "max_completion_tokens": 131072,
-            "tools": [{"type": "function", "function": {"name": "Agent"}}],
-            "messages": [{"role": "user", "content": "hi"}]
-        });
-        assert!(!is_auxiliary_request(&main_chat), "主对话不得被隔离");
-
-        let with_tool_history = json!({
-            "max_tokens": 256,
-            "messages": [
-                {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "Agent", "arguments": "{}"}}]},
-                {"role": "tool", "tool_call_id": "c1", "content": "done"}
-            ]
-        });
-        assert!(!is_auxiliary_request(&with_tool_history), "带工具历史的请求仍属主对话");
-
-        let multi_turn_short = json!({
-            "max_tokens": 256,
-            "messages": [
-                {"role": "user", "content": "hi"},
-                {"role": "assistant", "content": "hello"},
-                {"role": "user", "content": "再说一句"}
-            ]
-        });
-        assert!(
-            !is_auxiliary_request(&multi_turn_short),
-            "带 assistant 历史的多轮短输出对话仍属主对话"
-        );
-
-        let no_limit = json!({
-            "messages": [{"role": "user", "content": "hi"}]
-        });
-        assert!(!is_auxiliary_request(&no_limit), "无输出上限的普通请求不得误判");
-    }
 }

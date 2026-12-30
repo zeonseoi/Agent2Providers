@@ -241,11 +241,17 @@ cargo build --release --target wasm32-unknown-unknown
 
 ## 8. 协议变更记录
 
-### 2026-12（3.7.7 之后）：`verification.claim.v1` 支持极验 V4（`engine: "geetest4"`）领取验证
+### 2026-12（3.7.8 之后）：`verification.claim.v1` 签到/领取人机验证扩展至全部 10 款跨端内置引擎
 
-- **变更内容**：`verification.claim.v1` 的领取验证配置新增 `engine: "geetest4"` 引擎，插件在任务 `config` 中提供 `captchaId`（1～128 位 `[A-Za-z0-9_-]`，未传或非法时回退默认 `e413ccd653dcac337756536bc4d32413`）；宿主前端通过极验 V4 `product: "bind"` 滑块完成本次验证（支持可见人工拖动与无人值守静默求解），并把 `getValidate()` 结果序列化为 `param` 回传：JSON 字符串 `{"lot_number","captcha_output","pass_token","gen_time"}`，四个字段均须非空且不超过 8192 字符，整个 `param` 不超过 16384 字符且禁止 `\r`/`\n`/`\0` 与控制字符（`gen_time` 为数字时转为字符串）。既有 `engine: "aliyun"` 或省略 `engine` 的旧配置（`prefix` / `sceneId` / `region` / 可选 `protocol` V2/V3）行为保持不变。
-- **生效版本**：3.7.7 之后的首个宿主版本（配套内置 Skill `1.0.16`）；沿用现有 `agent2api-wasm-sdk` `verification::lease` 接口，无需新增 SDK 调用。
-- **兼容性与迁移**：既有使用阿里云配置的插件 100% 向后兼容，无需修改；插件若使用 `engine: "geetest4"`，需升级到包含本能力的宿主版本，未包含本能力的旧宿主无法完成该类验证（会被宿主按无效配置/超时退回 `captcha`，不会误报领取成功）。
+- **变更内容**：主程序将 `verification.claim.v1`（宿主租约校验、桌面端/网页端与移动端交互弹窗）从仅支持阿里云 V2/V3 扩展至全部 **10 款跨端内置人机验证引擎**：`aliyun`、`tcaptcha`、`geetest4`、`alicom4`、`geetest`、`yidun`、`dingxiang`、`turnstile`、`recaptcha`、`hcaptcha`（无需新增 `requires`）。`request.config` 的 `skipModelRequest` 放宽为可选布尔值，各引擎专属字段严格对齐 `login.captcha.*.v1` / `sms::Challenge`；`claim.verification.complete` 回传的 `param` 在阿里云保持原字符串，其余 9 款引擎为紧凑 JSON 字符串（如 `tcaptcha`：`{"ticket":"...","randstr":"..."}`、`geetest4`/`alicom4`：`{"lot_number":"...","captcha_output":"...","pass_token":"...","gen_time":"..."}`）；三端界面复用 `/api/plugin-captcha/frame/{engine}` 独立承载页与沙箱弹窗（与定时任务验证共享互斥锁），并在非阿里云回执被接收后自动延展短唤醒窗口以支持动态重发挑战。
+- **生效版本**：主程序 `3.7.8` 之后的发布版本及内置「Agent2API 插件制作」Skill（`1.0.17`）。
+- **兼容性与迁移**：既有官方与第三方插件 **100% 向后兼容**（阿里云 V2/V3 流程不变）；在 `verification.claim.v1` 中使用非阿里云引擎的新插件在 `<= 3.7.8` 旧主程序上会被拒收，请在 `pack.json` 中标注 `min_app_version` 并先升级主程序。
+
+### 2026-12（3.7.7 之后）：新增 7 款高频跨端人机验证引擎与受控宿主承载页
+
+- **变更内容**：主程序在原有阿里云（V2/V3）、极验三代与阿里号码认证基础上，新增 7 项登录/短信人机验证能力：`login.captcha.tcaptcha.v1`（腾讯验证码 2.0 国内/国际版，支持可选 `aidEncrypted` → `{ ticket, randstr }`）、`login.captcha.geetest4.v1`（极验四代 `gt4.js` → `{ lot_number, captcha_output, pass_token, gen_time }`）、`login.captcha.yidun.v1`（网易易盾 NECaptcha → `{ validate, token? }`）、`login.captcha.dingxiang.v1`（顶象 → `{ token }`）、`login.captcha.turnstile.v1`（Cloudflare Turnstile → `{ token }`）、`login.captcha.recaptcha.v1`（Google reCAPTCHA v2，默认支持 `recaptcha.net` 镜像与 `google` 切换 → `{ token }`）与 `login.captcha.hcaptcha.v1`（hCaptcha → `{ token }`）。同时放宽全部非阿里云 `login.captcha.*.v1` 的前置依赖为 `login.interaction.v1` 或 `login.sms.v1` 任一，且除极验三代外均支持作为短信初始验证（`sms.challenge`）与动态挑战；对校验来源域名的 6 款引擎改由主程序专用静态端点 `/api/plugin-captcha/frame/{engine}` 承载（按引擎严格 CSP、禁止 `connect-src 'self'`、`MessageChannel` 独占握手），强绑官网域名的站点可继续以桌面端 `login.webview-capture.v1` 兜底。`agent2api-wasm-sdk` 同步补齐 7 款引擎的 `login::*` 结构体、`Captcha::*` 构造器与 `sms::Challenge::*` 变体。
+- **生效版本**：主程序 `3.7.7` 之后的发布版本、更新后的 `agent2api-wasm-sdk` 及内置「Agent2API 插件制作」Skill（`1.0.16`）。
+- **兼容性与迁移**：既有官方与第三方插件 **100% 向后兼容**（`protocol: 1`、`abi: 1` 及原有 3 款人机验证能力不变）；使用新验证能力的插件在 `<= 3.7.7` 旧主程序上会被能力预检拦截并提示升级主程序，建议同步在 `pack.json` 标注对应 `min_app_version`。
 
 ### 2026-12（3.7.7 / 后续版本）：`pack.json` 支持可选 `min_app_version` / `minAppVersion` 与分发目录版本级兼容元数据
 

@@ -22,9 +22,29 @@ use super::{
 };
 
 const TEMPLATE_JSON: &str = include_str!("v5_template.json");
-/// 上游网关实际拒绝约 500KB 以上的 prompt 文本（HTTP 403 / 4011 access_rejected [U002]），
-/// 预留余量后按 400 KiB 预算裁剪历史消息，避免长对话触发全账号 4011。
-const MAX_V5_PROMPT_BYTES: usize = media::PROMPT_BUDGET_BYTES;
+/// 单次 v5 请求文本硬保护上限（8 MiB，远超 100 万 token 上下文所需字节，防止 3x 嵌套模板 + 加密撑爆 128 MiB WASM 线性内存）。
+const MAX_V5_PROMPT_BYTES: usize = 8 * 1024 * 1024;
+/// 触发主动携带 `after_compaction: true` 的明文输入字节阈值（约 480k tokens 偏保守估算），
+/// 避免超长上下文在服务端 ~532k 处触发压缩拦截或返回 4026。
+const COMPACTION_NUDGE_PROMPT_BYTES: usize = 960 * 1024;
+/// Trae CN Agent v5 通道（`solo_agent` 路由）自 2026-12-29 晚起校验
+/// `run_context.capabilities.available_tool_list` 至少包含 10 项（实测 9 项返回 `403 / 4011 [U002]`，
+/// 10 项返回 200）。使用无副作用占位槽凑足 16 项，服务端按内置工具表过滤后不会暴露给模型。
+const V5_MIN_AVAILABLE_TOOL_SLOTS: usize = 16;
+
+fn v5_available_tool_list(has_tools: bool) -> Value {
+    let mut list: Vec<String> = Vec::with_capacity(V5_MIN_AVAILABLE_TOOL_SLOTS);
+    if has_tools {
+        list.push("ToolSearch".to_string());
+        list.push("DeferExecuteTool".to_string());
+    }
+    let mut idx = 1usize;
+    while list.len() < V5_MIN_AVAILABLE_TOOL_SLOTS {
+        list.push(format!("tool_slot_{idx:02}"));
+        idx += 1;
+    }
+    json!(list)
+}
 
 pub struct V5ContinuationContext {
     pub turn: Value,
@@ -33,6 +53,7 @@ pub struct V5ContinuationContext {
     pub render_state: Value,
     pub biz_context: Value,
     pub compaction_capabilities: Value,
+    pub after_compaction: bool,
 }
 
 pub struct V5Request {
@@ -86,6 +107,10 @@ pub fn v5_reasoning_level(asked: Option<&str>, route: &Route) -> &'static str {
     }
 }
 
+pub fn should_set_after_compaction(max_mode: bool, prompt_bytes: usize) -> bool {
+    max_mode || prompt_bytes >= COMPACTION_NUDGE_PROMPT_BYTES
+}
+
 fn build_v5_headers_inner(
     token: &str,
     device_id: &str,
@@ -97,10 +122,11 @@ fn build_v5_headers_inner(
     trae_req_id: &str,
     sealed: &SealedBody,
 ) -> Value {
-    let (os_version, cpu) = match os_family {
-        "mac" => ("macOS", "Apple"),
-        "linux" => ("Linux", "Intel"),
-        _ => ("Windows 11 Pro", "Intel"),
+    let platform = if os_family == "mac" { "mac" } else { "windows" };
+    let (os_version, cpu) = if platform == "mac" {
+        ("macOS", "Apple")
+    } else {
+        ("Windows 11 Pro", "Intel")
     };
     let span6 = &span[..span.len().min(6)];
     let mut map = serde_json::Map::with_capacity(42);
@@ -120,7 +146,7 @@ fn build_v5_headers_inner(
         ("x-device-id", device_id),
         ("x-device-brand", "All Series"),
         ("x-device-cpu", cpu),
-        ("x-device-type", os_family),
+        ("x-device-type", platform),
         ("x-machine-id", machine_id),
         ("x-os-version", os_version),
         ("x-user-region", "CN"),
@@ -134,7 +160,7 @@ fn build_v5_headers_inner(
         ("x-trae-request-id", trae_req_id),
         ("x-lscbd-aid", "787976"),
         ("x-ss-dp", "787976"),
-        ("x-lscbd-platform", os_family),
+        ("x-lscbd-platform", platform),
         ("x-ahanet-timeout", "86400"),
         ("referer", "https://trae-api-cn.mchost.guru/api/agent/v5/generate"),
         ("x-request-pin", sealed.pin.as_str()),
@@ -254,9 +280,8 @@ fn read_v5(
     messages: &[Value],
     sees: bool,
     uploaded_images: &HashMap<String, String>,
-    max_bytes: usize,
 ) -> ReadV5 {
-    if let Some(flat) = media::flatten_messages_within(messages, sees, max_bytes) {
+    if let Some(flat) = media::flatten_messages(messages, sees) {
         if flat.has_unuploadable {
             return ReadV5 {
                 system: flat.system,
@@ -292,7 +317,7 @@ fn read_v5(
     }
     ReadV5 {
         system: String::new(),
-        prompt: media::clamp_prompt_text(plain_prompt(messages), max_bytes),
+        prompt: plain_prompt(messages),
         image_ids: Vec::new(),
         has_unuploadable: false,
     }
@@ -364,18 +389,7 @@ pub fn build_v5_request(
         .collect();
 
     let sees = route.supports_images != Some(false);
-    let tool_rule = if offered.is_empty() {
-        String::new()
-    } else {
-        tool_rule_text(&offered)
-    };
-    let prompt_budget = MAX_V5_PROMPT_BYTES.saturating_sub(tool_rule.len());
-    let fitted = read_v5(
-        prepared.messages(),
-        sees,
-        uploaded_images,
-        prompt_budget,
-    );
+    let fitted = read_v5(prepared.messages(), sees, uploaded_images);
     if fitted.has_unuploadable {
         return Ok(None);
     }
@@ -383,10 +397,10 @@ pub fn build_v5_request(
     if base_prompt.trim().is_empty() {
         return Ok(None);
     }
-    let prompt = if tool_rule.is_empty() {
+    let prompt = if offered.is_empty() {
         base_prompt
     } else {
-        format!("{base_prompt}{tool_rule}")
+        format!("{base_prompt}{}", tool_rule_text(&offered))
     };
     if prompt.len() > MAX_V5_PROMPT_BYTES {
         return Err(Error::http(
@@ -415,6 +429,10 @@ pub fn build_v5_request(
         route.function.trim()
     };
     let max_mode = is_max_route(route);
+    let after_compaction = should_set_after_compaction(max_mode, prompt.len());
+    if after_compaction {
+        body["after_compaction"] = json!(true);
+    }
     if let Some(agent) = body.pointer_mut("/run_context/agent").and_then(Value::as_object_mut) {
         agent.insert("model_name".to_string(), json!(cfg));
         agent.insert("config_name".to_string(), json!(cfg));
@@ -425,7 +443,11 @@ pub fn build_v5_request(
             agent.insert("function".to_string(), json!(fn_name));
             agent.insert(
                 "agent_name".to_string(),
-                json!(if fn_name == "solo_agent" { "Agent" } else { fn_name }),
+                json!(if matches!(fn_name, "solo_agent" | "solo_agent_remote") {
+                    "Agent"
+                } else {
+                    fn_name
+                }),
             );
         }
     }
@@ -443,10 +465,10 @@ pub fn build_v5_request(
     let now_ms = util::now()?;
     let (date, stamp) = agent_v3::beijing_day(now_ms);
     let os_family = headers::platform()?;
-    let (system_type, os_version, shell) = match os_family {
-        "mac" => ("macOS", "macOS", "zsh"),
-        "linux" => ("Linux", "Linux", "bash"),
-        _ => ("Windows", "Windows 11 Pro", "powershell5"),
+    let (system_type, os_version, shell) = if os_family == "mac" {
+        ("macOS", "macOS", "zsh")
+    } else {
+        ("Windows", "Windows 11 Pro", "powershell5")
     };
     let unique_user_id = {
         let dev = util::text(secret, &["deviceId"]);
@@ -517,7 +539,7 @@ pub fn build_v5_request(
                 .collect();
             cap.insert(
                 "available_tool_list".into(),
-                json!(["ToolSearch", "DeferExecuteTool"]),
+                v5_available_tool_list(true),
             );
             cap.insert("mcp_tool_names".into(), json!({ "client": names }));
             cap.insert(
@@ -531,7 +553,10 @@ pub fn build_v5_request(
                 }]),
             );
         } else {
-            cap.insert("available_tool_list".into(), json!([]));
+            cap.insert(
+                "available_tool_list".into(),
+                v5_available_tool_list(false),
+            );
             cap.insert("mcp_tool_names".into(), json!({}));
             cap.insert("mcp_tools".into(), json!([]));
         }
@@ -544,6 +569,7 @@ pub fn build_v5_request(
         render_state: body["render_state"].clone(),
         biz_context: body["biz_context"].clone(),
         compaction_capabilities: body["compaction_capabilities"].clone(),
+        after_compaction,
     };
 
     Ok(Some(V5Request {
@@ -584,12 +610,52 @@ mod tests {
         assert_eq!(h["x-app-version-code"], json!("20261222"));
         assert_eq!(h["x-trae-exec-review-capability"], json!("exec_review_v1"));
         assert_eq!(h["x-request-pin"], json!("0102030405060708"));
+        assert_eq!(h["x-device-type"], json!("windows"));
+        assert_eq!(h["x-lscbd-platform"], json!("windows"));
+        assert_eq!(h["x-os-version"], json!("Windows 11 Pro"));
         assert!(h.get("x-helios").is_none());
         assert!(h.get("x-medusa").is_none());
+
+        // Linux / 未知宿主平台归一为合法 Windows 桌面标识，mac 保持 macOS。
+        let linux_h = build_v5_headers_inner(
+            "tok-1",
+            "123456789012345",
+            &"a".repeat(64),
+            "linux",
+            "0123456789abcdef0123456789abcdef",
+            "0123456789abcdef",
+            "req_uuid",
+            "req_abcd",
+            &sealed,
+        );
+        assert_eq!(linux_h["x-device-type"], json!("windows"));
+        assert_eq!(linux_h["x-lscbd-platform"], json!("windows"));
+        assert_eq!(linux_h["x-os-version"], json!("Windows 11 Pro"));
+        assert_eq!(linux_h["x-device-cpu"], json!("Intel"));
+
+        let mac_h = build_v5_headers_inner(
+            "tok-1",
+            "123456789012345",
+            &"a".repeat(64),
+            "mac",
+            "0123456789abcdef0123456789abcdef",
+            "0123456789abcdef",
+            "req_uuid",
+            "req_abcd",
+            &sealed,
+        );
+        assert_eq!(mac_h["x-device-type"], json!("mac"));
+        assert_eq!(mac_h["x-lscbd-platform"], json!("mac"));
+        assert_eq!(mac_h["x-os-version"], json!("macOS"));
+        assert_eq!(mac_h["x-device-cpu"], json!("Apple"));
+
+        assert!(should_set_after_compaction(true, 10));
+        assert!(!should_set_after_compaction(false, COMPACTION_NUDGE_PROMPT_BYTES - 1));
+        assert!(should_set_after_compaction(false, COMPACTION_NUDGE_PROMPT_BYTES));
     }
 
     #[test]
-    fn fits_long_conversation_within_upstream_prompt_budget() {
+    fn preserves_long_conversation_without_silent_middle_truncation() {
         let dense = r#"{"k":1234567890,"v":"abcdefghij"},"#.repeat(8_000);
         let mut messages = vec![json!({ "role": "user", "content": "marker-start" })];
         for i in 0..6 {
@@ -600,11 +666,13 @@ mod tests {
         }
         messages.push(json!({ "role": "user", "content": "marker-end" }));
 
-        let full = read_v5(&messages, true, &HashMap::new(), MAX_V5_PROMPT_BYTES);
+        let full = read_v5(&messages, true, &HashMap::new());
         let whole = full.whole();
-        assert!(whole.len() <= MAX_V5_PROMPT_BYTES);
+        assert!(whole.contains("marker-start"));
+        for i in 0..6 {
+            assert!(whole.contains(&format!("marker-mid-{i}")));
+        }
         assert!(whole.contains("marker-end"));
-        assert!(whole.contains("已省略较早的"));
     }
 
     #[test]
@@ -662,5 +730,23 @@ mod tests {
         assert_eq!(v5_reasoning_level(Some("max"), &alias_route), "extra_high");
         assert_eq!(v5_reasoning_level(Some("low"), &alias_route), "light");
         assert_eq!(v5_reasoning_level(None, &alias_route), "high");
+    }
+
+    #[test]
+    fn v5_available_tool_list_meets_gateway_minimum_with_and_without_tools() {
+        let plain = v5_available_tool_list(false);
+        let plain_arr = plain.as_array().unwrap();
+        assert_eq!(plain_arr.len(), V5_MIN_AVAILABLE_TOOL_SLOTS);
+        assert!(!plain_arr.iter().any(|v| v == "ToolSearch" || v == "DeferExecuteTool"));
+        let plain_unique: HashSet<&str> = plain_arr.iter().filter_map(Value::as_str).collect();
+        assert_eq!(plain_unique.len(), V5_MIN_AVAILABLE_TOOL_SLOTS);
+
+        let with_tools = v5_available_tool_list(true);
+        let tools_arr = with_tools.as_array().unwrap();
+        assert_eq!(tools_arr.len(), V5_MIN_AVAILABLE_TOOL_SLOTS);
+        assert_eq!(tools_arr[0], json!("ToolSearch"));
+        assert_eq!(tools_arr[1], json!("DeferExecuteTool"));
+        let tools_unique: HashSet<&str> = tools_arr.iter().filter_map(Value::as_str).collect();
+        assert_eq!(tools_unique.len(), V5_MIN_AVAILABLE_TOOL_SLOTS);
     }
 }
