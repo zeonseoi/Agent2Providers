@@ -113,6 +113,7 @@ pub fn should_set_after_compaction(max_mode: bool, prompt_bytes: usize) -> bool 
 
 fn build_v5_headers_inner(
     token: &str,
+    uid: &str,
     device_id: &str,
     machine_id: &str,
     os_family: &str,
@@ -121,6 +122,8 @@ fn build_v5_headers_inner(
     req_id: &str,
     trae_req_id: &str,
     sealed: &SealedBody,
+    helios: Option<&str>,
+    medusa: Option<&str>,
 ) -> Value {
     let platform = if os_family == "mac" { "mac" } else { "windows" };
     let (os_version, cpu) = if platform == "mac" {
@@ -135,6 +138,10 @@ fn build_v5_headers_inner(
         ("accept", "*/*"),
         ("user-agent", "TraeClient/TTNet"),
         ("x-ide-token", token),
+        ("x-cloudide-token", token),
+        ("x-uid", uid),
+        ("x-plugin-channel", "stable_cn"),
+        ("request-traffic-type", "prod"),
         ("app-version", endpoints::V5_CLIENT_VERSION),
         ("package-type", "stable_cn"),
         ("x-app-id", endpoints::APP_ID),
@@ -169,6 +176,12 @@ fn build_v5_headers_inner(
     ] {
         map.insert(k.to_string(), Value::String(v.to_string()));
     }
+    if let Some(helios) = helios {
+        map.insert("x-helios".to_string(), Value::String(helios.to_string()));
+    }
+    if let Some(medusa) = medusa {
+        map.insert("x-medusa".to_string(), Value::String(medusa.to_string()));
+    }
     map.insert(
         "authorization".to_string(),
         Value::String(format!("Cloud-IDE-JWT {token}")),
@@ -195,10 +208,15 @@ pub fn v5_headers(secret: &Value, sealed: &SealedBody) -> Result<Value> {
     let req_id = format!("req_{}", util::uuid()?);
     let trae_req_id = format!("req_{}", util::random_hex(12)?);
     let os_family = headers::platform()?;
+    let uid = util::header(&util::text(secret, &["uid"]), 480)?;
     let device_id = util::header(&util::text(secret, &["deviceId"]), 480)?;
     let machine_id = util::header(&util::text(secret, &["machineId"]), 480)?;
+    // 与 v3 通道一致：网关对缺少 x-helios / x-medusa 的请求会返回 403 + 4011（access_rejected）。
+    let helios = format!("1:{}:{}", sealed.at, util::random_hex(16)?);
+    let medusa = format!("m{}", util::b64url(&util::random(24)?));
     Ok(build_v5_headers_inner(
         &token,
+        &uid,
         &device_id,
         &machine_id,
         os_family,
@@ -207,6 +225,8 @@ pub fn v5_headers(secret: &Value, sealed: &SealedBody) -> Result<Value> {
         &req_id,
         &trae_req_id,
         sealed,
+        Some(&helios),
+        Some(&medusa),
     ))
 }
 
@@ -587,7 +607,7 @@ mod tests {
     use crate::agent_v3_crypto::seal_with;
 
     #[test]
-    fn v5_headers_match_3444_shape_without_helios_medusa() {
+    fn v5_headers_include_v3_style_security_fields() {
         let sealed = seal_with(
             b"{}",
             [1, 2, 3, 4, 5, 6, 7, 8],
@@ -597,6 +617,7 @@ mod tests {
         );
         let h = build_v5_headers_inner(
             "tok-1",
+            "uid-1",
             "123456789012345",
             &"a".repeat(64),
             "windows",
@@ -605,6 +626,8 @@ mod tests {
             "req_uuid",
             "req_abcd",
             &sealed,
+            Some("1:1766724000:abcdef0123456789"),
+            Some("mAbCdEf123456"),
         );
         assert_eq!(h["x-app-version"], json!("3.4.44"));
         assert_eq!(h["x-app-version-code"], json!("20261222"));
@@ -613,12 +636,17 @@ mod tests {
         assert_eq!(h["x-device-type"], json!("windows"));
         assert_eq!(h["x-lscbd-platform"], json!("windows"));
         assert_eq!(h["x-os-version"], json!("Windows 11 Pro"));
-        assert!(h.get("x-helios").is_none());
-        assert!(h.get("x-medusa").is_none());
+        assert_eq!(h["x-cloudide-token"], json!("tok-1"));
+        assert_eq!(h["x-uid"], json!("uid-1"));
+        assert_eq!(h["x-plugin-channel"], json!("stable_cn"));
+        assert_eq!(h["request-traffic-type"], json!("prod"));
+        assert_eq!(h["x-helios"], json!("1:1766724000:abcdef0123456789"));
+        assert_eq!(h["x-medusa"], json!("mAbCdEf123456"));
 
         // Linux / 未知宿主平台归一为合法 Windows 桌面标识，mac 保持 macOS。
         let linux_h = build_v5_headers_inner(
             "tok-1",
+            "uid-1",
             "123456789012345",
             &"a".repeat(64),
             "linux",
@@ -627,6 +655,8 @@ mod tests {
             "req_uuid",
             "req_abcd",
             &sealed,
+            None,
+            None,
         );
         assert_eq!(linux_h["x-device-type"], json!("windows"));
         assert_eq!(linux_h["x-lscbd-platform"], json!("windows"));
@@ -635,6 +665,7 @@ mod tests {
 
         let mac_h = build_v5_headers_inner(
             "tok-1",
+            "uid-1",
             "123456789012345",
             &"a".repeat(64),
             "mac",
@@ -643,6 +674,8 @@ mod tests {
             "req_uuid",
             "req_abcd",
             &sealed,
+            None,
+            None,
         );
         assert_eq!(mac_h["x-device-type"], json!("mac"));
         assert_eq!(mac_h["x-lscbd-platform"], json!("mac"));

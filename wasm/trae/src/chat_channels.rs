@@ -180,26 +180,28 @@ pub fn order_v5_routes(routes: &[Route]) -> Vec<Route> {
 }
 
 /// 编排 v5 候选路由：
-/// - 已有 `solo_agent` 路由始终最优先；
-/// - 当客户端携带工具定义且目录里只有 `chat_v3` 等非 `solo_agent` 路由时，在队首合成一条 `solo_agent` 优先路由
-///   （避开 `chat_v3` 在 v5 下把工具调用以 DSML 原文输出到正文的问题），同时保留原路由作为 4001/4023/5900000 兜底。
+/// - 目录自带的 `solo_agent` 路由始终最优先；
+/// - 当目录里没有 `solo_agent` 且客户端携带工具时，把合成的 `solo_agent` 路由放到最后兜底：
+///   上游 `solo_agent` 路由会额外拦截较长输入并返回 `403 / 4011 [U002]`，优先走目录原路由可正常承载工具与长上下文；
+///   原路由返回 4001/4023/5900000 时仍会回落到合成的 `solo_agent`。
 pub fn order_v5_routes_for(routes: &[Route], has_tools: bool) -> Vec<Route> {
-    let mut out = Vec::with_capacity(routes.len() + usize::from(has_tools));
+    let native_solo = routes.iter().any(|route| route.function == "solo_agent");
+    let mut out = Vec::with_capacity(routes.len() + usize::from(has_tools && !native_solo));
     for route in routes {
         if route.function == "solo_agent" {
             out.push(route.clone());
         }
     }
-    if has_tools && out.is_empty() {
+    for route in routes {
+        if route.function != "solo_agent" {
+            out.push(route.clone());
+        }
+    }
+    if has_tools && !native_solo {
         if let Some(first) = routes.first() {
             let mut solo = first.clone();
             solo.function = "solo_agent".to_string();
             out.push(solo);
-        }
-    }
-    for route in routes {
-        if route.function != "solo_agent" {
-            out.push(route.clone());
         }
     }
     out
@@ -738,7 +740,7 @@ mod tests {
 
         let with_tools = order_v5_routes_for(&[make("chat_v3")], true);
         let tool_names: Vec<&str> = with_tools.iter().map(|r| r.function.as_str()).collect();
-        assert_eq!(tool_names, vec!["solo_agent", "chat_v3"]);
+        assert_eq!(tool_names, vec!["chat_v3", "solo_agent"]);
     }
 
     #[test]
