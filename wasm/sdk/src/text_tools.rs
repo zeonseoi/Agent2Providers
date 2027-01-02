@@ -1,24 +1,29 @@
-//! Trae 流式正文中的文本工具调用截留与还原（状态机入口，零外部正则依赖）。
+//! 流式正文中的文本工具调用截留与还原（状态机入口，零外部正则依赖）。
 //!
-//! 解决 DeepSeek V4 / V4.1（如 `deepseek-v4.1-flash-1214`）及部分模型在 Trae 上游
-//! 将原生工具调用漏进正文流的问题：
+//! 解决部分模型将原生工具调用漏进正文流的问题：
 //! - DeepSeek DSML 标记（兼容全角 `｜` / 半角 `|`、单双竖线、多余空格及 `calls` / `function_calls` / `tool_calls`）；
 //! - Hermes / GLM `<tool_call>...</tool_call>`（JSON 与 `<arg_key>`/`<arg_value>`）及残留闭合尾渣；
-//! - Anthropic 风格 `<function_calls><invoke name="...">...</invoke></function_calls>`（仅对允许的工具生效）。
+//! - Anthropic 风格 `<function_calls><invoke name="...">...</invoke></function_calls>`（仅对允许的工具生效）；
+//! - 通用 `<tool_use ...>...</tool_use>`（白名单强门控，支持 JSON 与 `<parameter>` 载荷及自闭合）；
+//! - 门控元工具扁平标签 `<tool_search>` / `<ToolSearch>` 与 `<defer_execute_tool>` / `<DeferExecuteTool>`。
 //!
 //! 位于 Markdown 代码围栏（```` ``` ```` / `~~~`）、行内反引号或引用块中的示例文本原样放行，
 //! 不误拦截普通解释内容；跨分片截断的标签按最小前缀暂存，绝不把半截标记漏到客户端。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use agent2api_wasm_sdk::{Error, Result, Value};
+use crate::{json, Error, Result, Value};
 
-use super::text_tools_parse::{
-    attr_value, could_start_known_tag, find_json_object_end, find_plain_call_start,
-    find_tool_call_close, parse_attributes, parse_dsml_invoke_body, parse_dsml_tag,
-    parse_glm_args, parse_plain_call_at, parse_tool_call_json, parse_xml_invoke_body,
-    partial_plain_call_suffix, plain_call_name_at, skip_ws, BlockParse, DsmlTagMatch,
-    PlainCallParse, MAX_XML_HEAD_BYTES,
+use crate::text_tools_parse::{
+    attr_value, could_start_known_tag, could_start_known_tag_with_flat, find_json_object_end,
+    find_plain_call_start, find_tool_call_close, parse_attributes, parse_dsml_invoke_body,
+    parse_dsml_tag, parse_glm_args, parse_plain_call_at, parse_tool_call_json,
+    parse_xml_invoke_body, partial_plain_call_suffix, plain_call_name_at, skip_ws,
+    BlockParse, DsmlTagMatch, PlainCallParse, MAX_XML_HEAD_BYTES,
+};
+use crate::text_tools_xml::{
+    match_stray_xml_close, parse_flat_meta_open, parse_named_xml_body, parse_tool_use_open,
+    parse_unnamed_tool_use_body, FlatMetaTag, FlatOpenTagMatch, XmlBodyParse, XmlOpenTagMatch,
 };
 
 const MAX_HOLD_BYTES: usize = 4 * 1024 * 1024;
@@ -170,7 +175,7 @@ impl QuoteState {
     }
 }
 
-fn norm_name(s: &str) -> String {
+pub(crate) fn norm_name(s: &str) -> String {
     s.chars()
         .filter(|ch| ch.is_ascii_alphanumeric())
         .map(|ch| ch.to_ascii_lowercase())
@@ -180,7 +185,7 @@ fn norm_name(s: &str) -> String {
 pub struct TextToolParser {
     enabled: bool,
     allowed_exact: HashSet<String>,
-    allowed_norm: HashSet<String>,
+    canonical_by_norm: HashMap<String, String>,
     buf: String,
     quote: QuoteState,
     after_tag: bool,
@@ -192,7 +197,7 @@ impl TextToolParser {
         Self {
             enabled: false,
             allowed_exact: HashSet::new(),
-            allowed_norm: HashSet::new(),
+            canonical_by_norm: HashMap::new(),
             buf: String::new(),
             quote: QuoteState::new(),
             after_tag: false,
@@ -206,19 +211,21 @@ impl TextToolParser {
         S: Into<String>,
     {
         let mut allowed_exact = HashSet::new();
-        let mut allowed_norm = HashSet::new();
+        let mut canonical_by_norm = HashMap::new();
         for item in allowed {
             let name = item.into();
             let trimmed = name.trim();
             if !trimmed.is_empty() {
-                allowed_norm.insert(norm_name(trimmed));
+                canonical_by_norm
+                    .entry(norm_name(trimmed))
+                    .or_insert_with(|| trimmed.to_string());
                 allowed_exact.insert(trimmed.to_string());
             }
         }
         Self {
             enabled: !allowed_exact.is_empty(),
             allowed_exact,
-            allowed_norm,
+            canonical_by_norm,
             buf: String::new(),
             quote: QuoteState::new(),
             after_tag: false,
@@ -226,17 +233,51 @@ impl TextToolParser {
         }
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn disable(&mut self) {
+        self.enabled = false;
+        self.buf.clear();
+        self.after_tag = false;
+    }
+
+    pub fn is_buffering(&self) -> bool {
+        !self.buf.is_empty() || self.after_tag
+    }
+
+    pub fn is_idle(&self) -> bool {
+        !self.enabled || (self.buf.is_empty() && !self.after_tag && !self.quote.is_quoted())
+    }
+
     pub fn had_truncated_call(&self) -> bool {
         self.truncated
     }
 
-    fn is_allowed_tool(&self, name: &str) -> bool {
+    /// 按白名单还原工具标准名：精确命中返回原名，归一化命中返回注册标准名，未命中返回 `None`。
+    pub fn canonical_name(&self, name: &str) -> Option<&str> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
-            return false;
+            return None;
         }
-        self.allowed_exact.contains(trimmed)
-            || self.allowed_norm.contains(&norm_name(trimmed))
+        if let Some(exact) = self.allowed_exact.get(trimmed) {
+            return Some(exact.as_str());
+        }
+        self.canonical_by_norm
+            .get(&norm_name(trimmed))
+            .map(String::as_str)
+    }
+
+    fn is_allowed_tool(&self, name: &str) -> bool {
+        self.canonical_name(name).is_some()
+    }
+
+    fn canonicalize_call(&self, mut call: TextToolCall) -> TextToolCall {
+        if let Some(canonical) = self.canonical_name(&call.name) {
+            call.name = canonical.to_string();
+        }
+        call
     }
 
     fn is_quoted_after(&self, prefix: &str) -> bool {
@@ -252,6 +293,49 @@ impl TextToolParser {
         }
     }
 
+    fn emit_buf_prefix(&mut self, out: &mut String, len: usize) {
+        let prefix = self.buf[..len].to_string();
+        self.buf.drain(..len);
+        self.after_tag = false;
+        self.emit_visible(out, &prefix);
+    }
+
+    /// 处理 `XmlBodyParse` 状态，返回 `true` 表示继续主循环，`false` 表示跳出循环。
+    fn apply_xml_body_parse(
+        &mut self,
+        open_len: usize,
+        parsed: XmlBodyParse,
+        text: &mut String,
+        calls: &mut Vec<TextToolCall>,
+        holding_call: &mut bool,
+    ) -> bool {
+        match parsed {
+            XmlBodyParse::Wait => {
+                *holding_call = true;
+                false
+            }
+            XmlBodyParse::Ready { call, consumed } => {
+                calls.push(call);
+                self.buf.drain(..open_len + consumed);
+                self.after_tag = true;
+                true
+            }
+            XmlBodyParse::NotAToolCall => {
+                self.emit_buf_prefix(text, open_len);
+                true
+            }
+            XmlBodyParse::RejectedWhole { consumed } => {
+                self.emit_buf_prefix(text, open_len + consumed);
+                true
+            }
+            XmlBodyParse::Truncated => {
+                self.truncated = true;
+                self.buf.clear();
+                false
+            }
+        }
+    }
+
     pub fn push(&mut self, chunk: &str) -> Result<PushOutput> {
         if !self.enabled {
             return Ok(PushOutput {
@@ -261,7 +345,7 @@ impl TextToolParser {
             });
         }
         if self.buf.len().saturating_add(chunk.len()) > MAX_HOLD_BYTES {
-            return Err(Error::http(502, "Trae 文本工具调用超过受控缓冲大小"));
+            return Err(Error::http(502, "文本工具调用超过受控缓冲大小"));
         }
         self.buf.push_str(chunk);
         self.drain(false)
@@ -278,6 +362,9 @@ impl TextToolParser {
         let mut text = String::new();
         let mut calls = Vec::new();
         let mut holding_call = false;
+        let allow_tool_search = self.is_allowed_tool(FlatMetaTag::ToolSearch.canonical_lookup_name());
+        let allow_defer_execute =
+            self.is_allowed_tool(FlatMetaTag::DeferExecuteTool.canonical_lookup_name());
 
         loop {
             if self.buf.is_empty() {
@@ -428,7 +515,7 @@ impl TextToolParser {
                                     break;
                                 }
                                 BlockParse::Ready { call, consumed } => {
-                                    calls.push(call);
+                                    calls.push(self.canonicalize_call(call));
                                     self.buf.drain(..len + consumed);
                                     self.after_tag = true;
                                     continue;
@@ -501,7 +588,7 @@ impl TextToolParser {
                         parse_tool_call_json(region, named.as_deref())
                     };
                     if let Some(call) = parsed {
-                        calls.push(call);
+                        calls.push(self.canonicalize_call(call));
                         self.buf.drain(..open_len + close_rel + close_len);
                         self.after_tag = true;
                         continue;
@@ -518,7 +605,7 @@ impl TextToolParser {
                 let region = &self.buf[open_len..];
                 if let Some(obj_end) = find_json_object_end(region) {
                     if let Some(call) = parse_tool_call_json(&region[..obj_end], named.as_deref()) {
-                        calls.push(call);
+                        calls.push(self.canonicalize_call(call));
                         self.buf.drain(..open_len + obj_end);
                         self.after_tag = true;
                         continue;
@@ -617,8 +704,8 @@ impl TextToolParser {
                     .map(str::trim)
                     .unwrap_or("")
                     .to_string();
-                if self.is_allowed_tool(&name) {
-                    match parse_xml_invoke_body(&self.buf[open_len..], &name, end) {
+                if let Some(canonical) = self.canonical_name(&name).map(str::to_string) {
+                    match parse_xml_invoke_body(&self.buf[open_len..], &canonical, end) {
                         BlockParse::Wait => {
                             holding_call = true;
                             break;
@@ -638,7 +725,130 @@ impl TextToolParser {
                 }
             }
 
-            if !end && could_start_known_tag(&self.buf) {
+            // 4) 紧跟标签/工具调用后的孤立闭合尾渣清理
+            if self.after_tag {
+                if let Some(close_len) =
+                    match_stray_xml_close(&self.buf, allow_tool_search, allow_defer_execute)
+                {
+                    self.buf.drain(..close_len);
+                    continue;
+                }
+            }
+
+            // 5) 通用 <tool_use ...>...</tool_use> 解析（严格白名单门控）
+            match parse_tool_use_open(&self.buf) {
+                XmlOpenTagMatch::Incomplete => {
+                    if !end {
+                        break;
+                    }
+                }
+                XmlOpenTagMatch::Matched {
+                    len: open_len,
+                    attrs_raw,
+                    self_closing,
+                } => {
+                    let attrs = parse_attributes(attrs_raw);
+                    let raw_name = attr_value(&attrs, "name").map(str::to_string);
+                    match raw_name {
+                        Some(name_val) => {
+                            let Some(canonical) =
+                                self.canonical_name(&name_val).map(str::to_string)
+                            else {
+                                self.emit_buf_prefix(&mut text, open_len);
+                                continue;
+                            };
+                            if self_closing {
+                                calls.push(TextToolCall {
+                                    name: canonical,
+                                    arguments: json!({}),
+                                });
+                                self.buf.drain(..open_len);
+                                self.after_tag = true;
+                                continue;
+                            }
+                            let parsed = parse_named_xml_body(
+                                &self.buf[open_len..],
+                                &canonical,
+                                &["tool_use"],
+                                end,
+                            );
+                            if self.apply_xml_body_parse(
+                                open_len,
+                                parsed,
+                                &mut text,
+                                &mut calls,
+                                &mut holding_call,
+                            ) {
+                                continue;
+                            }
+                            break;
+                        }
+                        None => {
+                            if self_closing {
+                                self.emit_buf_prefix(&mut text, open_len);
+                                continue;
+                            }
+                            let parsed = parse_unnamed_tool_use_body(
+                                &self.buf[open_len..],
+                                |name| self.canonical_name(name).map(str::to_string),
+                                end,
+                            );
+                            if self.apply_xml_body_parse(
+                                open_len,
+                                parsed,
+                                &mut text,
+                                &mut calls,
+                                &mut holding_call,
+                            ) {
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                }
+                XmlOpenTagMatch::None => {}
+            }
+
+            // 6) 门控扁平元工具标签 <tool_search> / <defer_execute_tool>（含大小写/驼峰变体）
+            match parse_flat_meta_open(&self.buf, allow_tool_search, allow_defer_execute) {
+                FlatOpenTagMatch::Incomplete => {
+                    if !end {
+                        break;
+                    }
+                }
+                FlatOpenTagMatch::Matched { tag, len: open_len } => {
+                    if let Some(canonical) = self
+                        .canonical_name(tag.canonical_lookup_name())
+                        .map(str::to_string)
+                    {
+                        let parsed = parse_named_xml_body(
+                            &self.buf[open_len..],
+                            &canonical,
+                            tag.tag_names(),
+                            end,
+                        );
+                        if self.apply_xml_body_parse(
+                            open_len,
+                            parsed,
+                            &mut text,
+                            &mut calls,
+                            &mut holding_call,
+                        ) {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                FlatOpenTagMatch::None => {}
+            }
+
+            if !end
+                && could_start_known_tag_with_flat(
+                    &self.buf,
+                    allow_tool_search,
+                    allow_defer_execute,
+                )
+            {
                 break;
             }
 
@@ -655,212 +865,5 @@ impl TextToolParser {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use agent2api_wasm_sdk::json;
-
-    fn run_chunks(input: &str, allowed: &[&str], step: usize) -> (String, Vec<TextToolCall>, bool) {
-        let mut parser = TextToolParser::new(allowed.iter().copied());
-        let mut text = String::new();
-        let mut calls = Vec::new();
-        if step == 0 {
-            let out = parser.push(input).unwrap();
-            text.push_str(&out.text);
-            calls.extend(out.calls);
-        } else {
-            let chars: Vec<char> = input.chars().collect();
-            for chunk in chars.chunks(step) {
-                let piece: String = chunk.iter().collect();
-                let out = parser.push(&piece).unwrap();
-                text.push_str(&out.text);
-                calls.extend(out.calls);
-            }
-        }
-        let tail = parser.finish().unwrap();
-        text.push_str(&tail.text);
-        calls.extend(tail.calls);
-        (text, calls, parser.had_truncated_call())
-    }
-
-    #[test]
-    fn parses_dsml_tool_search_fullwidth_and_ascii_pipes_across_arbitrary_splits() {
-        let samples = [
-            r#"<｜｜DSML｜｜ calls> <｜｜DSML｜｜ invoke name="ToolSearch"> <｜｜DSML｜｜ parameter name="tool_names" string="false">["pwsh", "mcp__mem0__mem0_search", "read", "write", "edit"]</｜｜DSML｜｜ parameter> </｜｜DSML｜｜ invoke> </｜｜DSML｜｜ calls>"#,
-            r#"< | | DSML | | calls> < | | DSML | | invoke name="ToolSearch"> < | | DSML | | parameter name="tool_names" string="false">["pwsh", "mcp__mem0__mem0_search", "read", "write", "edit"]</ | | DSML | | parameter> </ | | DSML | | invoke> </ | | DSML | | calls>"#,
-            "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"ToolSearch\">\n<｜DSML｜parameter name=\"tool_names\" string=\"false\">[\"pwsh\", \"mcp__mem0__mem0_search\", \"read\", \"write\", \"edit\"]</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>",
-        ];
-        for sample in samples {
-            for step in [0, 1, 2, 5, 13] {
-                let (text, calls, trunc) =
-                    run_chunks(sample, &["ToolSearch", "DeferExecuteTool", "pwsh"], step);
-                assert!(!trunc, "step={step}");
-                assert_eq!(text, "", "step={step} 不应泄漏任何 DSML 或空白");
-                assert_eq!(calls.len(), 1, "step={step}");
-                assert_eq!(calls[0].name, "ToolSearch");
-                assert_eq!(
-                    calls[0].arguments,
-                    json!({ "tool_names": ["pwsh", "mcp__mem0__mem0_search", "read", "write", "edit"] })
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn parses_parallel_dsml_defer_execute_and_preserves_leading_prose() {
-        let input = concat!(
-            "我先查看这两个文件。\n",
-            "<｜｜DSML｜｜ calls>",
-            "<｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">",
-            "<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">read</｜｜DSML｜｜ parameter>",
-            "<｜｜DSML｜｜ parameter name=\"params\" string=\"false\">{\"path\":\"a.rs\"}</｜｜DSML｜｜ parameter>",
-            "</｜｜DSML｜｜ invoke>",
-            "<｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">",
-            "<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">write</｜｜DSML｜｜ parameter>",
-            "<｜｜DSML｜｜ parameter name=\"params\" string=\"false\">{\"path\":\"b.html\",\"content\":\"<div>a < b</div>\"}</｜｜DSML｜｜ parameter>",
-            "</｜｜DSML｜｜ invoke>",
-            "</｜｜DSML｜｜ calls>"
-        );
-        for step in [0, 1, 3, 9] {
-            let (text, calls, trunc) =
-                run_chunks(input, &["ToolSearch", "DeferExecuteTool", "read", "write"], step);
-            assert!(!trunc);
-            assert_eq!(text, "我先查看这两个文件。\n");
-            assert_eq!(calls.len(), 2);
-            assert_eq!(calls[0].name, "DeferExecuteTool");
-            assert_eq!(
-                calls[0].arguments,
-                json!({ "toolName": "read", "params": { "path": "a.rs" } })
-            );
-            assert_eq!(calls[1].name, "DeferExecuteTool");
-            assert_eq!(
-                calls[1].arguments,
-                json!({ "toolName": "write", "params": { "path": "b.html", "content": "<div>a < b</div>" } })
-            );
-        }
-    }
-
-    #[test]
-    fn preserves_dsml_and_xml_examples_inside_code_fences_and_backticks() {
-        let sample_call = r#"<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="ToolSearch"><｜｜DSML｜｜ parameter name="tool_names" string="false">["read"]</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>"#;
-        for doc in [
-            format!("示例：\n```xml\n{sample_call}\n```\n结束。"),
-            format!("行内 `{sample_call}` 说明。"),
-            format!("引用：\n> {sample_call}\n完成。"),
-        ] {
-            for step in [0, 1, 7] {
-                let (text, calls, trunc) = run_chunks(&doc, &["ToolSearch", "read"], step);
-                assert!(!trunc);
-                assert!(calls.is_empty(), "代码块/引用内不应误解析为调用: {doc}");
-                assert_eq!(text, doc);
-            }
-        }
-    }
-
-    #[test]
-    fn parses_tool_call_json_and_strips_stray_closers() {
-        let json_call = "先执行命令。\n<tool_call>{\"name\":\"pwsh\",\"arguments\":{\"command\":\"ls\"}}</tool_call>";
-        for step in [0, 1, 4] {
-            let (text, calls, trunc) = run_chunks(json_call, &["pwsh"], step);
-            assert!(!trunc);
-            assert_eq!(text, "先执行命令。\n");
-            assert_eq!(
-                calls,
-                vec![TextToolCall {
-                    name: "pwsh".into(),
-                    arguments: json!({"command": "ls"})
-                }]
-            );
-        }
-
-        let stray = "</｜｜DSML｜｜ calls>";
-        for step in [0, 1, 3] {
-            let (text, calls, trunc) = run_chunks(stray, &["pwsh"], step);
-            assert!(!trunc);
-            assert_eq!(text, "");
-            assert!(calls.is_empty());
-        }
-    }
-
-    #[test]
-    fn recovers_malformed_dsml_variants_without_leaking_markup() {
-        // 合并的 `</parameter name=...>`、缺少 calls 开标签、误写斜杠开标签与多余闭合标签
-        let merged = concat!(
-            "我继续核对。\n\n",
-            "<｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">\n",
-            "<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">Bash</｜｜DSML｜｜ parameter name=\"params\" string=\"false\">{\"command\":\"echo one\"}</｜｜DSML｜｜ parameter>\n",
-            "</｜｜DSML｜｜ invoke>\n",
-            "</｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">\n",
-            "<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">Bash</｜｜DSML｜｜ parameter>\n",
-            "<｜｜DSML｜｜ parameter name=\"params\" string=\"false\">{\"command\":\"echo two\"}</｜｜DSML｜｜ parameter>\n",
-            "</｜｜DSML｜｜ parameter>\n",
-            "</｜｜DSML｜｜ invoke>\n",
-            "</｜｜DSML｜｜ calls>"
-        );
-        for step in [0, 1, 5, 13] {
-            let (text, calls, _) =
-                run_chunks(merged, &["ToolSearch", "DeferExecuteTool", "Bash"], step);
-            assert_eq!(text, "我继续核对。\n\n", "step={step}");
-            assert_eq!(calls.len(), 2, "step={step}");
-            assert_eq!(calls[0].arguments, json!({ "toolName": "Bash", "params": { "command": "echo one" } }));
-            assert_eq!(calls[1].arguments, json!({ "toolName": "Bash", "params": { "command": "echo two" } }));
-        }
-
-        // 缺少 `</parameter>`，直接以 `</invoke>` 收尾
-        let unclosed = concat!(
-            "<｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">\n",
-            "<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">Bash</｜｜DSML｜｜ parameter>\n",
-            "<｜｜DSML｜｜ parameter name=\"params\" string=\"true\">{\"command\":\"pwd\"}</｜｜DSML｜｜ invoke>\n",
-            "</｜｜DSML｜｜ invoke>\n",
-            "</｜｜DSML｜｜ calls>"
-        );
-        for step in [0, 1, 7] {
-            let (text, calls, _) =
-                run_chunks(unclosed, &["ToolSearch", "DeferExecuteTool", "Bash"], step);
-            assert_eq!(text, "", "step={step}");
-            assert_eq!(calls.len(), 1, "step={step}");
-            assert_eq!(calls[0].name, "DeferExecuteTool");
-            assert_eq!(calls[0].arguments["toolName"], json!("Bash"));
-            assert_eq!(
-                calls[0].arguments["params"],
-                json!("{\"command\":\"pwd\"}")
-            );
-        }
-    }
-
-    #[test]
-    fn drops_truncated_dsml_tail_and_recovers_plain_text_calls_across_chunks() {
-        let mut parser = TextToolParser::new(["ToolSearch", "DeferExecuteTool", "Bash", "Read"]);
-        let mut text = String::new();
-        let mut calls = Vec::new();
-        let chunks = [
-            "我继续比对。\n\nTo",
-            "olSearch({\"tool_names\":[\"Bash\",\"Read\"]})\n",
-            "DeferExecuteTool({\"toolName\":\"Read\",\"params\":{\"file_path\":\"a.rs\"}})\n",
-            "DeferExecuteTool({\"toolName\":\"Bash\",\"params\":{\"command\":\"echo \\\"a } b\\\"\"}});\n",
-            "```xml\nDeferExecuteTool({\"toolName\":\"Bash\",\"params\":{\"command\":\"literal\"}})\n```\n尾",
-        ];
-        for chunk in chunks {
-            let out = parser.push(chunk).unwrap();
-            text.push_str(&out.text);
-            calls.extend(out.calls);
-        }
-        let tail = parser.finish().unwrap();
-        text.push_str(&tail.text);
-        calls.extend(tail.calls);
-        assert_eq!(calls.len(), 3);
-        assert_eq!(calls[0].name, "ToolSearch");
-        assert_eq!(calls[0].arguments, json!({ "tool_names": ["Bash", "Read"] }));
-        assert_eq!(calls[1].name, "DeferExecuteTool");
-        assert_eq!(calls[1].arguments["params"]["file_path"], json!("a.rs"));
-        assert_eq!(calls[2].arguments["params"]["command"], json!("echo \"a } b\""));
-        assert!(text.contains("我继续比对。"));
-        assert!(text.contains("```xml\nDeferExecuteTool"));
-        assert!(text.contains("尾"));
-        assert!(!text.contains("ToolSearch("));
-
-        // 截断的 DSML 尾缀在结束时丢弃，不泄漏 `</`
-        let (text, calls, _) = run_chunks("正文</", &["ToolSearch"], 0);
-        assert_eq!(text, "正文");
-        assert!(calls.is_empty());
-    }
-}
+#[path = "text_tools_tests.rs"]
+mod tests;

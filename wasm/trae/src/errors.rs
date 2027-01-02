@@ -115,6 +115,92 @@ fn text_code(body: &Value) -> Option<&str> {
     .find(|value| is_safe_code_token(value))
 }
 
+const IMAGE_UPLOAD_FIXED_MESSAGES: [&str; 13] = [
+    "Trae 图片上传失败",
+    "Trae 图片上传地址申请失败",
+    "Trae 图片直传失败",
+    "Trae 图片上传接口未获插件授权",
+    "Trae 图片上传目标域名未获插件授权",
+    "Trae 图片上传目标域名解析到受限内网地址，已拦截直连",
+    "Trae 图片上传地址无效",
+    "Trae 图片上传地址不安全",
+    "Trae 图片上传节点缺失",
+    "Trae 图片上传仅支持 HTTPS 节点",
+    "Trae 图片上传节点格式无效",
+    "Trae 图片存储路径无效",
+    "Trae 图片上传申请缺少存储信息",
+];
+
+pub(crate) fn is_safe_host_token(host: &str) -> bool {
+    let bytes = host.as_bytes();
+    if bytes.is_empty() || bytes.len() > 253 || !host.contains('.') || host.contains("..") {
+        return false;
+    }
+    if matches!(bytes[0], b'.' | b'-') || matches!(bytes[bytes.len() - 1], b'.' | b'-') {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(*b, b'.' | b'-'))
+    {
+        return false;
+    }
+    host.split('.')
+        .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-'))
+}
+
+fn is_safe_host_list(inner: &str) -> bool {
+    let mut count = 0usize;
+    for token in inner.split('、') {
+        count += 1;
+        if count > 3 || !is_safe_host_token(token) {
+            return false;
+        }
+    }
+    count > 0
+}
+
+fn is_valid_http_status_str(http: &str) -> bool {
+    http.len() == 3
+        && http.bytes().all(|b| b.is_ascii_digit())
+        && matches!(http.parse::<u16>(), Ok(100..=599))
+}
+
+fn is_nonzero_canonical_i64(biz: &str) -> bool {
+    biz.parse::<i64>()
+        .ok()
+        .is_some_and(|n| n != 0 && n.to_string() == biz)
+}
+
+fn is_preserved_http_biz_detail(inner: &str, allow_text_code: bool) -> bool {
+    let mut saw_http = false;
+    let mut saw_biz = false;
+    let mut count = 0usize;
+    for part in inner.split('，') {
+        count += 1;
+        if count > 2 {
+            return false;
+        }
+        if let Some(http) = part.strip_prefix("HTTP ") {
+            if saw_http || saw_biz || !is_valid_http_status_str(http) {
+                return false;
+            }
+            saw_http = true;
+        } else if let Some(biz) = part.strip_prefix("业务码 ") {
+            if saw_biz {
+                return false;
+            }
+            if !is_nonzero_canonical_i64(biz) && (!allow_text_code || !is_safe_code_token(biz)) {
+                return false;
+            }
+            saw_biz = true;
+        } else {
+            return false;
+        }
+    }
+    saw_http || saw_biz
+}
+
 fn is_preserved_fallback(message: &str) -> bool {
     if message == "Trae 上游未接受本次请求" {
         return true;
@@ -125,41 +211,70 @@ fn is_preserved_fallback(message: &str) -> bool {
     else {
         return false;
     };
-    let mut saw_http = false;
-    let mut saw_biz = false;
-    let mut count = 0usize;
-    for part in inner.split('，') {
-        count += 1;
-        if count > 2 {
-            return false;
-        }
-        if let Some(http) = part.strip_prefix("HTTP ") {
-            if saw_http
-                || saw_biz
-                || http.len() != 3
-                || !http.bytes().all(|b| b.is_ascii_digit())
-                || !matches!(http.parse::<u16>(), Ok(100..=599))
-            {
-                return false;
-            }
-            saw_http = true;
-        } else if let Some(biz) = part.strip_prefix("业务码 ") {
-            if saw_biz {
-                return false;
-            }
-            let numeric = biz
-                .parse::<i64>()
-                .ok()
-                .is_some_and(|n| n != 0 && n.to_string() == biz);
-            if !numeric && !is_safe_code_token(biz) {
-                return false;
-            }
-            saw_biz = true;
-        } else {
-            return false;
-        }
+    is_preserved_http_biz_detail(inner, true)
+}
+
+fn is_preserved_image_upload_failed(message: &str) -> bool {
+    if IMAGE_UPLOAD_FIXED_MESSAGES.contains(&message) {
+        return true;
     }
-    saw_http || saw_biz
+    if let Some(inner) = message
+        .strip_prefix("Trae 图片上传目标域名（")
+        .and_then(|rest| rest.strip_suffix("）未获插件授权"))
+    {
+        return is_safe_host_list(inner);
+    }
+    if let Some(inner) = message
+        .strip_prefix("Trae 图片上传目标域名（")
+        .and_then(|rest| rest.strip_suffix("）解析到受限内网地址，已拦截直连"))
+    {
+        return is_safe_host_list(inner);
+    }
+    if let Some(inner) = message
+        .strip_prefix("Trae 图片上传地址申请失败（")
+        .and_then(|rest| rest.strip_suffix('）'))
+    {
+        return is_preserved_http_biz_detail(inner, false);
+    }
+    if let Some(http) = message
+        .strip_prefix("Trae 图片直传失败（HTTP ")
+        .and_then(|rest| rest.strip_suffix('）'))
+    {
+        return is_valid_http_status_str(http);
+    }
+    false
+}
+
+/// 构造脱敏的图片上传错误；非白名单文案统一收敛为固定安全提示，绝不回显凭据或签名 URL。
+pub fn image_upload_failed(status: u16, message: impl Into<String>, upstream_code: Option<i64>) -> Error {
+    let resolved_status = if (400..=599).contains(&status) { status } else { 502 };
+    let candidate = message.into();
+    let safe_message = if is_preserved_image_upload_failed(&candidate) {
+        candidate
+    } else {
+        "Trae 图片上传失败".to_string()
+    };
+    let mut error = Error::http(resolved_status, safe_message).with_code("trae_image_upload_failed");
+    error.upstream_code = upstream_code.filter(|c| *c != 0);
+    error
+}
+
+/// 将 `get_resource_upload_url` 的上游非 2xx/业务失败响应转为脱敏的 `trae_image_upload_failed`。
+pub fn upload_apply_failed(status: u16, body: &Value) -> Error {
+    let biz = code(body).filter(|c| *c != 0);
+    let mut parts: Vec<String> = Vec::with_capacity(2);
+    if (100..=599).contains(&status) {
+        parts.push(format!("HTTP {status}"));
+    }
+    if let Some(c) = biz {
+        parts.push(format!("业务码 {c}"));
+    }
+    let detail = if parts.is_empty() {
+        "Trae 图片上传地址申请失败".to_string()
+    } else {
+        format!("Trae 图片上传地址申请失败（{}）", parts.join("，"))
+    };
+    image_upload_failed(status, detail, biz)
 }
 
 fn is_safe_reject_tag(tag: &str) -> bool {
@@ -289,6 +404,25 @@ pub fn upstream(status: u16, body: &Value) -> Error {
             _ => "Trae 当前账号目录不支持本次请求所需的模型能力",
         };
         (400, "trae_route_capability", Cow::Borrowed(detail))
+    } else if marker == "trae_image_upload_failed" {
+        // 必须在 403/4011、401、413、429 等分支之前处理，避免二次 classify 误判成 trae_access_rejected。
+        let resolved_status = if (400..=599).contains(&status) { status } else { 502 };
+        let raw = raw_message(body);
+        let detail = if is_preserved_image_upload_failed(raw) {
+            Cow::Owned(raw.to_string())
+        } else {
+            Cow::Borrowed("Trae 图片上传失败")
+        };
+        (resolved_status, "trae_image_upload_failed", detail)
+    } else if marker == "trae_compaction_required" {
+        // 必须在 status == 413 通用分支之前处理，避免二次 classify 被改写为 trae_input_too_large。
+        (
+            413,
+            "trae_compaction_required",
+            Cow::Borrowed(
+                "Trae v5 上下文触发上游压缩上限（compaction_required），可压缩上下文或改用 -max 模型",
+            ),
+        )
     } else if c == Some(4026) {
         (
             413,
@@ -428,6 +562,15 @@ pub fn upstream_on(channel: &'static str, status: u16, body: &Value) -> Error {
 
 pub fn expired() -> Error {
     upstream(401, &json!({ "code": 1001 }))
+}
+
+#[allow(dead_code)]
+pub(crate) fn compaction_required() -> Error {
+    Error::http(
+        413,
+        "Trae v5 上下文触发上游压缩上限（compaction_required），可压缩上下文或改用 -max 模型",
+    )
+    .with_code("trae_compaction_required")
 }
 
 pub fn classify(status: u16, value: &Value) -> Value {
@@ -711,5 +854,107 @@ mod tests {
             spoofed["message"],
             json!("Trae 上游拒绝访问（HTTP 403，业务码 4011），可能是网关校验未通过或账号受限")
         );
+    }
+
+    #[test]
+    fn image_upload_failed_sanitizes_and_never_reclassifies_as_access_rejected() {
+        let apply_403 = upload_apply_failed(
+            403,
+            &json!({ "code": 4011, "message": "access_rejected Bearer secret https://signed.example/?sig=1" }),
+        );
+        assert_eq!(apply_403.status, Some(403));
+        assert_eq!(apply_403.code.as_deref(), Some("trae_image_upload_failed"));
+        assert_eq!(apply_403.upstream_code, Some(4011));
+        assert_eq!(apply_403.message, "Trae 图片上传地址申请失败（HTTP 403，业务码 4011）");
+        assert!(!apply_403.message.contains("Bearer") && !apply_403.message.contains("https://"));
+
+        // 二次 classify 绝不能被 403 + 4011 分支劫持成 trae_access_rejected。
+        let reclassified = classify(
+            403,
+            &json!({
+                "providerCode": "trae_image_upload_failed",
+                "upstreamCode": 4011,
+                "message": apply_403.message
+            }),
+        );
+        assert_eq!(reclassified["kind"], json!("fatal"));
+        assert_eq!(reclassified["status"], json!(403));
+        assert_eq!(reclassified["upstream_code"], json!(4011));
+        assert_eq!(reclassified["message"], json!(apply_403.message));
+
+        // 200 + 业务码折算为 502 但保留原始 HTTP 200 说明；code=0 不展示。
+        let apply_200 = upload_apply_failed(200, &json!({ "code": 4011 }));
+        assert_eq!(apply_200.status, Some(502));
+        assert_eq!(apply_200.message, "Trae 图片上传地址申请失败（HTTP 200，业务码 4011）");
+        let apply_zero = upload_apply_failed(500, &json!({ "code": 0, "message": "secret" }));
+        assert_eq!(apply_zero.status, Some(500));
+        assert_eq!(apply_zero.upstream_code, None);
+        assert_eq!(apply_zero.message, "Trae 图片上传地址申请失败（HTTP 500）");
+
+        // 阶段 2 与未授权白名单文案可保留；非法或含敏感内容的伪造文案一律收敛。
+        let put_503 = image_upload_failed(502, "Trae 图片直传失败（HTTP 503）", None);
+        assert_eq!(
+            upstream(502, &json!({ "providerCode": "trae_image_upload_failed", "message": put_503.message })).message,
+            "Trae 图片直传失败（HTTP 503）"
+        );
+        for msg in [
+            "Trae 图片上传接口未获插件授权",
+            "Trae 图片上传目标域名未获插件授权",
+            "Trae 图片上传目标域名解析到受限内网地址，已拦截直连",
+            "Trae 图片上传目标域名（tos-cn-beijing.ivolces.com）未获插件授权",
+            "Trae 图片上传目标域名（a.volces.com、b.bytetos.com、c.byteimg.com）未获插件授权",
+            "Trae 图片上传目标域名（x.ivolces.com）解析到受限内网地址，已拦截直连",
+        ] {
+            let built = image_upload_failed(502, msg, None);
+            assert_eq!(built.status, Some(502));
+            assert_eq!(built.message, msg);
+            let again = classify(
+                502,
+                &json!({ "providerCode": "trae_image_upload_failed", "message": built.message }),
+            );
+            assert_eq!(again["status"], json!(502));
+            assert_eq!(again["message"], json!(msg));
+        }
+        for bad in [
+            "Bearer secret-token https://tos.example/a?X-Amz-Signature=123",
+            "Trae 图片上传地址申请失败（HTTP 403，业务码 Bearer）",
+            "Trae 图片直传失败（HTTP 999）",
+            "Trae 图片上传目标域名（a.volces.com/path?sig=1）未获插件授权",
+            "Trae 图片上传目标域名（A.VOLCES.COM）未获插件授权",
+            "Trae 图片上传目标域名（a.com、b.com、c.com、d.com）未获插件授权",
+            "Trae 图片上传目标域名（..evil.com）解析到受限内网地址，已拦截直连",
+        ] {
+            let sanitized = upstream(
+                502,
+                &json!({ "providerCode": "trae_image_upload_failed", "message": bad }),
+            );
+            assert_eq!(sanitized.code.as_deref(), Some("trae_image_upload_failed"));
+            assert_eq!(sanitized.message, "Trae 图片上传失败");
+        }
+    }
+
+    #[test]
+    fn compaction_required_preserves_413_code_without_colliding_input_too_large() {
+        let err = compaction_required();
+        assert_eq!(err.status, Some(413));
+        assert_eq!(err.code.as_deref(), Some("trae_compaction_required"));
+        assert!(err.message.contains("compaction_required"));
+
+        // 即使伴随 413 状态码与 too long 文本，二次 classify 仍保留 trae_compaction_required。
+        let up = upstream(
+            413,
+            &json!({ "providerCode": "trae_compaction_required", "message": "input too long" }),
+        );
+        assert_eq!(up.status, Some(413));
+        assert_eq!(up.code.as_deref(), Some("trae_compaction_required"));
+        assert_eq!(up.message, err.message);
+
+        let classified = classify(
+            413,
+            &json!({ "code": "trae_compaction_required", "message": "context length exceeded" }),
+        );
+        assert_eq!(classified["kind"], json!("fatal"));
+        assert_eq!(classified["status"], json!(413));
+        assert_eq!(classified["message"], json!(err.message));
     }
 }

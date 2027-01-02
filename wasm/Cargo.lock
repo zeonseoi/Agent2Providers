@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "agent2api-wasm-kiro"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "agent2api-wasm-sdk",
  "base64",
@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "agent2api-wasm-qoder"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "aes",
  "agent2api-wasm-sdk",
@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "agent2api-wasm-qoder-intl"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "aes",
  "agent2api-wasm-sdk",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "agent2api-wasm-raccoon"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "agent2api-wasm-sdk",
  "base64",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "agent2api-wasm-trae"
-version = "0.1.16+fork.28"
+version = "0.1.18+fork.29"
 dependencies = [
  "agent2api-wasm-sdk",
  "base64",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "agent2api-wasm-trae-intl"
-version = "0.1.4"
+version = "0.1.6"
 dependencies = [
  "agent2api-wasm-sdk",
  "base64",
@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "agent2api-wasm-workbuddy"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "agent2api-wasm-sdk",
  "base64",
@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "agent2api-wasm-workbuddy-intl"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "agent2api-wasm-sdk",
  "base64",

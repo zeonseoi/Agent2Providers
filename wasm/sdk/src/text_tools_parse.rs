@@ -1,8 +1,8 @@
-//! Trae 文本工具调用的底层无状态解析器（DSML / `<tool_call>` / GLM / XML `<invoke>`）。
+//! 文本工具调用的底层无状态解析器（DSML / `<tool_call>` / GLM / XML `<invoke>`）。
 
-use agent2api_wasm_sdk::{json, Value};
+use crate::{json, Value};
 
-use super::text_tools::TextToolCall;
+use crate::text_tools::TextToolCall;
 
 pub const MAX_XML_HEAD_BYTES: usize = 512;
 
@@ -131,30 +131,67 @@ pub fn parse_dsml_tag(s: &str) -> DsmlTagMatch<'_> {
 }
 
 pub fn parse_attributes(raw: &str) -> Vec<(String, String)> {
-    let mut rest = raw.trim();
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
     let mut out = Vec::new();
-    while !rest.is_empty() {
-        let Some(eq) = rest.find('=') else {
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
             break;
-        };
-        let key = rest[..eq].trim().to_ascii_lowercase();
-        let after_eq = rest[eq + 1..].trim_start();
-        let Some(quote) = after_eq
-            .bytes()
-            .next()
-            .filter(|b| matches!(*b, b'"' | b'\''))
-        else {
+        }
+        let key_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        if i == key_start {
+            i += 1;
+            continue;
+        }
+        let key = raw[key_start..i].to_ascii_lowercase();
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
             break;
+        }
+        let val = if matches!(bytes[i], b'"' | b'\'') {
+            let quote = bytes[i];
+            i += 1;
+            let val_start = i;
+            while i < len && bytes[i] != quote {
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+            let slice = raw[val_start..i].to_string();
+            i += 1;
+            slice
+        } else {
+            let val_start = i;
+            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            raw[val_start..i].to_string()
         };
-        let content = &after_eq[1..];
-        let Some(end) = content.bytes().position(|b| b == quote) else {
-            break;
-        };
-        let val = content[..end].to_string();
         if !key.is_empty() {
             out.push((key, val));
         }
-        rest = content[end + 1..].trim_start();
     }
     out
 }
@@ -170,7 +207,7 @@ fn attrs_have_name(attrs: &str) -> bool {
     attr_value(&parse_attributes(attrs), "name").is_some_and(|name| !name.trim().is_empty())
 }
 
-fn decode_param_value(raw: &str, string_attr: Option<&str>) -> Value {
+pub fn decode_param_value(raw: &str, string_attr: Option<&str>) -> Value {
     if string_attr.is_some_and(|v| v.eq_ignore_ascii_case("true")) {
         return Value::String(raw.to_string());
     }
@@ -502,6 +539,14 @@ pub fn parse_xml_invoke_body(body: &str, name: &str, end: bool) -> BlockParse {
 }
 
 pub fn could_start_known_tag(tail: &str) -> bool {
+    could_start_known_tag_with_flat(tail, false, false)
+}
+
+pub fn could_start_known_tag_with_flat(
+    tail: &str,
+    allow_tool_search: bool,
+    allow_defer_execute: bool,
+) -> bool {
     if !tail.starts_with('<') {
         return false;
     }
@@ -534,7 +579,11 @@ pub fn could_start_known_tag(tail: &str) -> bool {
     {
         return true;
     }
-    false
+    crate::text_tools_xml::could_start_xml_or_flat_tag(
+        tail,
+        allow_tool_search,
+        allow_defer_execute,
+    )
 }
 
 

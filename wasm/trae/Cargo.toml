@@ -1,6 +1,6 @@
 [package]
 name = "agent2api-wasm-trae"
-version = "0.1.16+fork.28"
+version = "0.1.18+fork.29"
 edition = "2021"
 license = "AGPL-3.0-only"
 
